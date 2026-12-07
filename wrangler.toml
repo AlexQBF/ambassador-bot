@@ -6,13 +6,30 @@ compatibility_date = "2026-06-01"
 [ai]
 binding = "AI"
 
+# База проходок. Создаётся сама при первой сборке.
+[[d1_databases]]
+binding = "DB"
+database_name = "ambassador-bot"
+
+# Раз в минуту: отчёты, вечерний вопрос в 23:00 по Еревану, ночное закрытие дня
+[triggers]
+crons = ["* * * * *"]
+
 [observability]
 enabled = true
 
 # Обычные переменные. Секреты (BOT_TOKEN, OPENAI_KEY, WEBHOOK_SECRET) сюда не писать,
 # их добавлять в Cloudflare как Secret.
 [vars]
-ALLOWED_IDS = "171859933,290491613"            # номера Telegram через запятую, узнать командой /id
+ALLOWED_IDS = "7317844900"            # кто может наговаривать отчёты: номера Telegram через запятую (/id)
+ADMIN_IDS = "171859933,290491613"              # администраторы: правят любые проходки, вносят KPI и закупки
+AMBASSADOR_ID = ""          # номер амбассадора, с чьими данными работают администраторы; пусто — каждый со своими (для проверки)
+REPORT_IDS = "171859933,290491613"             # кому ещё присылать готовые отчёты (должны один раз написать боту)
 OPENAI_MODEL = "gpt-6.2-sol"
-WHISPER_HINT = ""           # подсказка для расшифровки: названия брендов и заведений через запятую
-EXTRA_PROMPT = ""           # доп. инструкция для саммари
+AMBASSADOR_NAME = "Глеб"
+AMBASSADOR_NAME_DAT = "Глебу"
+REPORT_FILE_PREFIX = "Gleb_Armenia"
+REPORT_BRANDS = "DEUS, Satyr"  # по каждому бренду отдельная таблица xlsx
+BRANDS = "DEUS, Satyr, BlackBurn, Darkside, Starline, Must Have, Sarma, Serbetli, Trofimoff's, Palitra, Hell, Kraken, Spectrum, Хулиган, Original Virginia, Macbellzy, Dogma, Jent, Bonche, Bliss, Mazaya, Apocalypse, Nakhla"
+WHISPER_HINT = ""           # своя подсказка для расшифровки; если пусто, берётся BRANDS
+EXTRA_PROMPT = ""           # доп. инструкция для ИИ
