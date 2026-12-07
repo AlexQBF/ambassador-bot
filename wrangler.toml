@@ -1,0 +1,18 @@
+name = "ambassador-bot"
+main = "src/worker.js"
+compatibility_date = "2026-06-01"
+
+# Whisper (Workers AI)
+[ai]
+binding = "AI"
+
+[observability]
+enabled = true
+
+# Обычные переменные. Секреты (BOT_TOKEN, OPENAI_KEY, WEBHOOK_SECRET) сюда не писать,
+# их добавлять в Cloudflare как Secret.
+[vars]
+ALLOWED_IDS = ""            # номера Telegram через запятую, узнать командой /id
+OPENAI_MODEL = "gpt-6.2-sol"
+WHISPER_HINT = ""           # подсказка для расшифровки: названия брендов и заведений через запятую
+EXTRA_PROMPT = ""           # доп. инструкция для саммари
