@@ -1,32 +1,230 @@
-// Бот амбассадора Vektor Sigma: голосовое или текст -> саммари
-// Telegram -> воркер Cloudflare -> Whisper (Workers AI) -> OpenAI -> ответ в чат
+// Бот амбассадора Vektor Sigma
+// Голосовое или текст -> проходка в базе -> уточняющие вопросы -> в конце дня HTML-отчёт
+// для владельцев и таблицы xlsx для брендов
+// Telegram -> воркер Cloudflare -> Whisper (Workers AI) -> OpenAI; данные в D1
 
-const CODE_VERSION = "1.0 · 1";
+import { SEED_VISITS } from "./seed.js";
+
+const CODE_VERSION = "2.3 · 5";
+
+const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
+const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
 
 const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
 const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
 const MAX_FILE_BYTES = 20 * 1024 * 1024; // больше Telegram боту не отдаёт
 const TG_LIMIT = 4096;
+const TZ_HOURS = 4;        // Ереван
+const ASK_HOUR = 23;       // во сколько спросить «проходки закончил?»
+const AUTOCLOSE_HOUR = 3;  // во сколько закрыть день самому, если ответа не было
+const MAX_QUESTIONS = 3;   // вопросов за один раз
+const ID_PREFIX = "AM26-";
 
-const SUMMARY_PROMPT = `Ты помощник амбассадора кальянных брендов (компания Vektor Sigma, Армения).
-Амбассадор присылает отчёт: наговаривает голосом или пишет текстом. Голос расшифрован автоматически,
-поэтому в тексте бывают ошибки распознавания, особенно в названиях брендов, вкусов и заведений.
+const QUESTIONS = `1. Когда и где прошла встреча? С кем говорил, из какого он заведения и кто там решает, что закупать?
+2. Что по каждому бренду показал, что вместе прокурили и что оставил на пробу? Какие именно вкусы?
+3. Что мастер или гости сказали своими словами? Что понравилось, что смутило, с чем сравнили?
+4. Что узнал о полке или закупках, что поможет нам при следующем визите?
+5. Чем закончилась встреча: попросили прайс, выбрали позиции, оформили заказ, отложили решение или отказались? Если отложили — почему?
+6. О чём конкретно договорились: кто что делает и когда ты возвращаешься за ответом?
+7. Если смотрел полку: какие бренды стоят, в каких фасовках, примерно сколько банок и сколько разных вкусов? Видел сам или рассказал мастер?
+8. Если обсуждали замену: какую конкретно позицию готовы заменить, на какой наш вкус и при какой цене?
+9. Если оставил образцы: кому, какие и сколько? Как их будут тестировать — с командой, на гостях или в меню?
+10. Если это повторный визит: что изменилось после прошлого раза? Образец попробовали, прайс посмотрели, вкус поставили в меню?
+11. Если заказ оформлен: на какое заведение, какие позиции, фасовки и количество? Есть номер заказа или переписка для сверки?
+12. Если нужна наша помощь: что конкретно нужно от Вектор Сигма или бренда и к какому сроку?
+13. Если был ивент или выезд в регион: где проходил, какие точки посетил, сколько было участников, что раздали и какие расходы понесли?`;
 
-Сделай саммари отчёта на русском языке:
-1. Первая строка: суть отчёта одним-двумя предложениями.
-2. Дальше короткие пункты по смыслу: где был и с кем говорил, что сделано, о чём договорились,
-   цифры и даты, проблемы и возражения, что нужно сделать дальше.
-   Раздел, по которому в отчёте ничего нет, не пиши.
+function intakePrompt(env) {
+  const name = env.AMBASSADOR_NAME || "Глеб";
+  return `Ты принимаешь полевые отчёты амбассадора кальянных брендов (${name}, компания Вектор Сигма, Армения).
+Он наговаривает голосом или пишет текстом о проходках: визитах в заведения, встречах с мастерами и владельцами.
+Голос расшифрован автоматически, в названиях брендов, вкусов и заведений бывают ошибки распознавания.
+${env.BRANDS ? "Бренды, которые встречаются: " + env.BRANDS + "." : ""}
 
-Правила:
-- Только то, что есть в отчёте. Ничего не додумывай и не добавляй от себя.
-- Цифры, даты, имена и названия сохраняй точно.
-- Явную ошибку распознавания в названии исправляй, только если уверен; если не уверен,
-  оставь как есть и поставь рядом (?).
-- Пиши коротко, без вступлений и без выводов от себя.
-- Обычный текст без разметки: без звёздочек, решёток и таблиц. Пункты начинай с «— ».`;
+Твоя задача по каждому сообщению:
+1. Понять, о каких проходках речь. В одном сообщении может быть несколько проходок.
+   - Новая проходка: id пустой.
+   - Ответ на твои вопросы или продолжение рассказа: это дополнение проходки «в работе», укажи её id.
+   - Он вспомнил детали старой проходки («была встреча тогда-то с тем-то»): найди её в списке
+     всех проходок по дате, заведению и человеку и укажи её id. Если подходят несколько или ни одна,
+     не записывай, а спроси в reply, какую встречу он имеет в виду (visits оставь пустым).
+   - Повторный визит в заведение, где он уже был, в другой день: это новая проходка, а не дополнение.
+2. В note запиши все новые факты из сообщения по этой проходке связным текстом: кто, что показал,
+   какие вкусы, что сказали, полка, чем закончилось, о чём договорились, цифры, даты, номера заказов.
+   Ничего не выбрасывай и не сокращай по смыслу, ничего не додумывай. Убери только слова-паразиты и повторы.
+3. Сверь проходку со списком вопросов и реши, что спросить.
 
-const seenUpdates = new Set(); // защита от повторной доставки (пока жив экземпляр воркера)
+Режим записи (mode):
+- "add": обычный случай, note добавляется к уже записанному.
+- "rewrite": он просит исправить или затереть сказанное раньше («в прошлом аудио поправь то-то»,
+  «удали прошлое аудио, скажу заново», «не Мосо, а Нарек»). В note напиши заново ВЕСЬ текст по проходке:
+  всё, что остаётся верным из уже записанного, с исправлениями, без затёртого. Старые заметки будут
+  заменены этим текстом. Если после затирания по проходке ничего не остаётся, ставь "delete".
+- "delete": он просит убрать проходку целиком (ошибся, такой встречи не было, записал не то).
+- «Прошлое аудио» — это заметки с самым поздним временем у проходок из строки «Прошлое сообщение затронуло».
+- Править и удалять можно только проходки с пометкой «записана сегодня». Для остальных ставь "add"
+  и скажи в reply, что старые проходки можно только дополнять.
+
+Список вопросов:
+${QUESTIONS}
+
+Правила вопросов:
+- Вопросы 1–6 обязательны для каждой новой проходки. Вопросы 7–13 задавай, только если сработало
+  условие (смотрел полку, обсуждали замену, оставил образцы, повторный визит, оформлен заказ,
+  нужна помощь, был ивент или выезд).
+- Спрашивай только то, чего нет в уже записанном по проходке и в новом сообщении. Если ответ есть
+  хотя бы частично по сути, не спрашивай.
+- Номера из «уже спрашивал» повторно не задавай, даже если он ответил «не знаю» или не ответил.
+- В ask клади все недостающие вопросы по проходке, самые важные первыми; бот сам задаст не больше ${MAX_QUESTIONS} за раз.
+- Формулируй вопрос коротко и по ситуации, на «ты», с названием заведения, если проходок несколько.
+  Не копируй формулировку из списка целиком: спрашивай только недостающую часть.
+- По дополнениям к старым проходкам вопросы не задавай.
+
+Поля проходки:
+- venue: название заведения. Если заведение уже есть в списке известных, пиши в точности как там.
+- date: дата проходки ГГГГ-ММ-ДД. Если не сказал, для новой проходки ставь сегодняшнюю.
+- date_label: дата для отчёта, например «07.12.2026»; если дата приблизительная, так и напиши.
+- contact: с кем говорил и его роль, например «Мосо, старший мастер». Если никого не было, так и напиши.
+- guest: true, если это не визит в заведение к мастеру или владельцу, а контакт с гостями на собственной
+  смене амбассадора (он работает в заведении и дал гостям попробовать). Такие контакты записываются,
+  но в план проходок не засчитываются. Обычный визит — false. Для существующей проходки повтори её
+  текущее значение, если сообщение его не меняет.
+- shelf: одной строкой состав и размер полки, если он её описал (бренды, сколько банок и вкусов), иначе пусто.
+- Для существующей проходки поля venue, date, date_label, contact, shelf оставляй пустыми,
+  если сообщение их не меняет.
+- Явную ошибку распознавания в названии исправляй, только если уверен; иначе оставь как есть и поставь (?).
+
+close_day ставь true, только если он прямо сказал, что проходки на сегодня закончены и аудио больше
+не будет, либо ответил «да» на вопрос бота, закончил ли он проходки. Если ответил, что ещё будут, false.
+
+reply: короткий ответ ему на «ты», одна-три строки: что ты записал (заведение, суть), чтобы он мог
+проверить, что понят верно. Без вопросов из списка (их бот добавит сам), без разметки.
+Если сообщение не про проходки (вопрос, приветствие, проверка), ответь по делу и visits оставь пустым.
+kpi и purchases заполняет только администратор; для амбассадора они всегда пустые.`;
+}
+
+function reportPrompt(env) {
+  const name = env.AMBASSADOR_NAME || "Глеб";
+  const dat = env.AMBASSADOR_NAME_DAT || "Глебу";
+  return `Ты готовишь внутренний отчёт компании Вектор Сигма (дистрибьютор кальянного табака, Армения)
+о работе амбассадора (${name}). Читают отчёт владельцы бизнеса. На входе все проходки амбассадора.
+
+Верни JSON:
+- title: заголовок отчёта, 3–6 слов, по сути периода (например «Первые проходки Глеба»).
+- subtitle: одна строка: главный вывод или вопрос, на который отвечает отчёт.
+- lead: executive summary одним абзацем: сколько проходок и за какие даты (контакты с гостями на смене
+  считай отдельно: «N внешних проходок и M контактов с гостями»), что самое важное произошло
+  в последние дни, по каким заведениям и брендам есть движение. Только цифры и факты из проходок.
+- paragraphs: 2–4 абзаца выводов: что получается, что мешает заказам, какие сигналы по каждому бренду,
+  где следующий шаг понятен, а где нет.
+- tasks: 3–6 пунктов «что поручить ${dat}»: куда и зачем его направить дальше. Это ориентиры для
+  руководителей, а не жёсткие задачи. title — «Заведение — действие.», text — что именно выяснить или сделать.
+- visits: для каждой проходки с пометкой ПЕРЕПИСАТЬ верни id и text: один связный абзац для раздела
+  «По заведениям» по всем её заметкам. Сохрани все факты, имена, вкусы, цифры и договорённости,
+  убери повторы. Для остальных проходок ничего не возвращай.
+
+Правила: только факты из проходок, ничего не додумывай. Если данные противоречат друг другу или дата
+неточная, напиши «требует сверки». Деловой русский язык, короткие предложения, без разметки и без воды.`;
+}
+
+const ADMIN_PROMPT = `
+
+СЕЙЧАС ПИШЕТ АДМИНИСТРАТОР (руководитель), а не амбассадор. Обращайся на «вы».
+Он работает с проходками амбассадора и с данными для отчётов брендам.
+- Он может править и удалять ЛЮБЫЕ проходки, в том числе старые: ограничение «только в день записи»
+  на него не действует. Обычно он вносит правку, о которой попросил амбассадор. Режимы те же:
+  "add", "rewrite" (в note весь исправленный текст проходки), "delete".
+- Уточняющие вопросы из списка ему не задавай (ask пустой). close_day всегда false.
+- KPI. Если он называет план или факт месяца по бренду, верни строку в kpi: month (ГГГГ-ММ), brand,
+  plan_kg (план прироста заказов, кг), plan_visits (план проходок), plan_reports (план недельных отчётов),
+  fact_visits (сколько проходок засчитать; null — считать по базе), fact_reports (сдано недельных отчётов),
+  share_rub (доля бренда в выплате, ₽). Чего он не назвал, ставь null: прежнее значение сохранится.
+  Если сказал «для обоих брендов» или не назвал бренд, верни строку на каждый бренд отчётов.
+- Закупки с визитов. Если он присылает данные о заказах заведений (обычно расчёт из бота МоегоСклада),
+  верни по строке на каждую пару «заказ + бренд» в purchases: action "set", venue (как в списке известных
+  заведений, если оно там есть), order_date (ГГГГ-ММ-ДД), brand, order_kg (сколько бренда в заказе, кг),
+  base_kg (среднемесячная база заказов по бренду, кг), order_amd и base_amd (то же в драмах, если есть).
+  Граммы переводи в килограммы. Чего нет, ставь null. Прирост не считай: его посчитает бот.
+  Чтобы убрать строку, верни её с action "delete" (нужны venue, order_date, brand).
+- В reply коротко перечисли, что записано или изменено, чтобы он мог проверить.`;
+
+const INTAKE_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["reply", "close_day", "visits", "kpi", "purchases"],
+  properties: {
+    reply: { type: "string" },
+    close_day: { type: "boolean" },
+    kpi: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["month", "brand", "plan_kg", "plan_visits", "plan_reports", "fact_visits", "fact_reports", "share_rub"],
+        properties: {
+          month: { type: "string" }, brand: { type: "string" },
+          plan_kg: { type: ["number", "null"] }, plan_visits: { type: ["number", "null"] },
+          plan_reports: { type: ["number", "null"] }, fact_visits: { type: ["number", "null"] },
+          fact_reports: { type: ["number", "null"] }, share_rub: { type: ["number", "null"] },
+        },
+      },
+    },
+    purchases: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["action", "venue", "order_date", "brand", "order_kg", "base_kg", "order_amd", "base_amd"],
+        properties: {
+          action: { type: "string", enum: ["set", "delete"] },
+          venue: { type: "string" }, order_date: { type: "string" }, brand: { type: "string" },
+          order_kg: { type: ["number", "null"] }, base_kg: { type: ["number", "null"] },
+          order_amd: { type: ["number", "null"] }, base_amd: { type: ["number", "null"] },
+        },
+      },
+    },
+    visits: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false,
+        required: ["id", "mode", "guest", "date", "date_label", "venue", "contact", "shelf", "note", "ask"],
+        properties: {
+          id: { type: "string" }, mode: { type: "string", enum: ["add", "rewrite", "delete"] }, guest: { type: "boolean" },
+          date: { type: "string" }, date_label: { type: "string" },
+          venue: { type: "string" }, contact: { type: "string" }, shelf: { type: "string" },
+          note: { type: "string" },
+          ask: {
+            type: "array",
+            items: {
+              type: "object", additionalProperties: false, required: ["n", "text"],
+              properties: { n: { type: "integer" }, text: { type: "string" } },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+const REPORT_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["title", "subtitle", "lead", "paragraphs", "tasks", "visits"],
+  properties: {
+    title: { type: "string" }, subtitle: { type: "string" }, lead: { type: "string" },
+    paragraphs: { type: "array", items: { type: "string" } },
+    tasks: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["title", "text"],
+        properties: { title: { type: "string" }, text: { type: "string" } },
+      },
+    },
+    visits: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["id", "text"],
+        properties: { id: { type: "string" }, text: { type: "string" } },
+      },
+    },
+  },
+};
 
 export default {
   async fetch(request, env) {
@@ -40,20 +238,23 @@ export default {
         await handleUpdate(update, env);
         return new Response("ok");
       }
-      if (url.pathname === "/setup") {
+      if (url.pathname === "/setup" || url.pathname === "/seed") {
         if (url.searchParams.get("key") !== env.WEBHOOK_SECRET) {
           return new Response("forbidden", { status: 403 });
         }
-        return json(await setup(url, env));
+        if (url.pathname === "/setup") return json(await setup(url, env));
+        return json(await seed(env, url.searchParams.get("id")));
       }
       if (url.pathname === "/check") {
+        let db = false;
+        try { await initDb(env); db = true; } catch (e) { db = shortError(e); }
         return json({
           version: CODE_VERSION,
-          BOT_TOKEN: !!env.BOT_TOKEN,
-          OPENAI_KEY: !!env.OPENAI_KEY,
+          BOT_TOKEN: !!env.BOT_TOKEN, OPENAI_KEY: !!env.OPENAI_KEY,
           WEBHOOK_SECRET: !!env.WEBHOOK_SECRET,
-          ALLOWED_IDS: allowedIds(env).length,
-          AI: !!env.AI,
+          ALLOWED_IDS: ids(env.ALLOWED_IDS).length, ADMIN_IDS: ids(env.ADMIN_IDS).length,
+          AMBASSADOR_ID: !!String(env.AMBASSADOR_ID || "").trim(), REPORT_IDS: ids(env.REPORT_IDS).length,
+          AI: !!env.AI, DB: db,
         });
       }
       return new Response("Бот амбассадора " + CODE_VERSION);
@@ -62,65 +263,106 @@ export default {
       return new Response("ok"); // Telegram не должен повторять доставку из-за нашей ошибки
     }
   },
+
+  // раз в минуту: готовит отчёты, вечером спрашивает про конец дня, ночью закрывает день сам
+  async scheduled(event, env) {
+    try {
+      await initDb(env);
+      const now = localNow();
+      const rows = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'state:%'").all();
+      for (const row of rows.results || []) {
+        const uid = row.k.slice(6);
+        try {
+          await tick(env, uid, JSON.parse(row.v), now);
+        } catch (err) {
+          console.error("tick error", uid, err && err.stack ? err.stack : err);
+        }
+      }
+    } catch (err) {
+      console.error("scheduled error", err && err.stack ? err.stack : err);
+    }
+  },
 };
 
-// ---------- Telegram ----------
+// ---------- Приём сообщений ----------
 
 async function handleUpdate(update, env) {
   const msg = update.message;
   if (!msg || !msg.from || msg.chat.type !== "private") return;
+  await initDb(env);
 
-  if (seenUpdates.has(update.update_id)) return;
-  seenUpdates.add(update.update_id);
-  if (seenUpdates.size > 500) seenUpdates.delete(seenUpdates.values().next().value);
+  // повторная доставка того же сообщения
+  const fresh = await env.DB.prepare("INSERT OR IGNORE INTO seen (id, ts) VALUES (?, ?)")
+    .bind(update.update_id, Date.now()).run();
+  if (!fresh.meta.changes) return;
 
   const chatId = msg.chat.id;
+  const uid = String(msg.from.id);
   const text = (msg.text || "").trim();
 
-  if (text === "/id") {
-    await send(env, chatId, "Ваш номер: " + msg.from.id);
-    return;
+  if (text === "/id") return void await send(env, chatId, "Ваш номер: " + uid);
+  const admin = ids(env.ADMIN_IDS).includes(uid);
+  if (!admin && !ids(env.ALLOWED_IDS).includes(uid)) {
+    return void await send(env, chatId, "Доступа к боту нет. Ваш номер: " + uid);
   }
-  if (!allowedIds(env).includes(String(msg.from.id))) {
-    await send(env, chatId, "Доступа к боту нет. Ваш номер: " + msg.from.id);
-    return;
+  // администратор работает с данными амбассадора; без AMBASSADOR_ID — со своими (для проверки)
+  const target = admin && String(env.AMBASSADOR_ID || "").trim() ? String(env.AMBASSADOR_ID).trim() : uid;
+  if (admin && (text === "/start" || text === "/help")) {
+    return void await send(env, chatId,
+      "Вы администратор" + (target !== uid ? " и работаете с проходками амбассадора." : ". AMBASSADOR_ID не задан, поэтому данные у вас свои, отдельные.") + "\n\n" +
+      "Что можно написать или наговорить:\n" +
+      "— правку любой проходки, в том числе старой: «в Cali 3 декабря говорил не с Мосо, а с Нареком», «удали проходку в Ghost от 22 ноября»;\n" +
+      "— план и факт KPI: «DEUS, декабрь: план прироста 8,8 кг, 30 проходок, 4 недельных отчёта, доля 30000 ₽», «сдано недельных отчётов 2»;\n" +
+      "— закупки с визитов: вставьте расчёт из бота МоегоСклада (заведение, дата заказа, бренд, сколько кг в заказе, среднемесячная база, суммы).\n\n" +
+      "/report — пересобрать и разослать отчёты");
   }
   if (text === "/start" || text === "/help") {
-    await send(env, chatId,
-      "Наговорите отчёт голосовым или напишите текстом. В ответ пришлю саммари.");
-    return;
+    return void await send(env, chatId,
+      "Наговори или напиши, как прошла проходка: где был, с кем говорил, что показал, чем закончилось. " +
+      "Если чего-то не хватит, я спрошу.\n\n" +
+      "Вспомнил детали старой встречи — просто скажи, когда и с кем она была, и что добавить.\n\n" +
+      "Ошибся — скажи, что поправить или что прошлое аудио надо затереть. Править и удалять можно в день записи.\n\n" +
+      "Когда проходки на сегодня закончены, скажи об этом, и я соберу отчёт.\n\n" +
+      "/report — собрать отчёт сейчас");
+  }
+  if (text === "/report") {
+    const state = await getState(env, target);
+    state.needReport = true; state.tries = 0; state.open = false;
+    await putState(env, target, state);
+    return void await send(env, chatId, "Собираю отчёты, пришлю файлами через пару минут.");
+  }
+  if (text === "/reset") {
+    if (!admin) return void await send(env, chatId, "Команда недоступна.");
+    if (target !== uid) return void await send(env, chatId, "Вы работаете с данными амбассадора, их командой стереть нельзя. Для проверки на своих данных уберите AMBASSADOR_ID.");
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM visits WHERE uid = ?").bind(uid),
+      env.DB.prepare("DELETE FROM kv WHERE k IN (?, ?, ?, ?, ?)").bind("state:" + uid, "seq:" + uid, "report:" + uid, "kpi:" + uid, "buys:" + uid),
+    ]);
+    return void await send(env, chatId, "Ваши проходки, KPI, закупки и отчёт удалены. Данные других людей не тронуты.");
   }
 
   const media = msg.voice || msg.audio || msg.video_note;
-  if (!media && !text) {
-    await send(env, chatId, "Понимаю голосовые, аудио и текст.");
-    return;
-  }
+  if (!media && !text) return void await send(env, chatId, "Понимаю голосовые, аудио и текст.");
 
   let status = null;
   try {
     let report = text;
     if (media) {
       if (media.file_size && media.file_size > MAX_FILE_BYTES) {
-        await send(env, chatId, "Запись слишком большая (больше 20 МБ). Разбейте на части.");
-        return;
+        return void await send(env, chatId, "Запись слишком большая (больше 20 МБ). Разбей на части.");
       }
       status = await send(env, chatId, "🎧 Расшифровываю…");
       report = await transcribe(env, media.file_id);
-      if (!report) {
-        await send(env, chatId, "Не разобрал речь в записи. Попробуйте ещё раз.");
-        return;
-      }
+      if (!report) return void await send(env, chatId, "Не разобрал речь в записи. Попробуй ещё раз.");
     } else {
       await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
     }
-
-    const summary = await summarize(env, report);
-    await send(env, chatId, summary, msg.message_id);
+    const answer = await intake(env, target, report, admin, target !== uid);
+    await send(env, chatId, answer, msg.message_id);
     if (media) await sendTranscript(env, chatId, report);
   } catch (err) {
     console.error("handle error", err && err.stack ? err.stack : err);
-    await send(env, chatId, "Не получилось: " + shortError(err));
+    await send(env, chatId, "Не получилось, сообщение не записано: " + shortError(err));
   } finally {
     if (status && status.message_id) {
       await tg(env, "deleteMessage", { chat_id: chatId, message_id: status.message_id });
@@ -128,40 +370,626 @@ async function handleUpdate(update, env) {
   }
 }
 
+// Разбор сообщения: какие проходки, что записать, что спросить
+async function intake(env, uid, message, admin, foreign) {
+  const now = localNow();
+  const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+  const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]");
+  const state = await getState(env, uid);
+  const all = await loadVisits(env, uid);
+  const byId = new Map(all.map((v) => [v.id, v]));
+
+  const focusIds = new Set(state.focus || []);
+  const since = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
+  for (const v of all) if (v.created_day === now.day || (admin && v.date >= since)) focusIds.add(v.id);
+  const focus = [...focusIds].map((id) => byId.get(id)).filter(Boolean);
+  const venues = [...new Set(all.map((v) => v.venue))];
+
+  const input = [
+    `Сегодня ${now.day} (${now.weekday}), в Ереване ${now.time}.`,
+    "Известные заведения: " + (venues.join("; ") || "пока нет"),
+    "Все проходки (id · дата · заведение · с кем):\n" +
+      (all.slice(-200).map((v) => `${v.id} · ${v.date_label || v.date} · ${v.venue} · ${v.contact || "—"}`).join("\n") || "пока нет"),
+    "Проходки в работе (сегодняшние и те, по которым ты задавал вопросы):\n" +
+      (focus.map((v) =>
+        `[${v.id}] ${v.venue} · ${v.date_label || v.date} · ${v.contact || "—"}` +
+        `${v.created_day === now.day ? " · записана сегодня" : ""}${v.guest ? " · контакт с гостями (guest: true)" : ""}\n` +
+        `Полка: ${v.shelf || "—"}\nУже записано:\n${notesList(v) || "—"}\n` +
+        `Уже спрашивал номера: ${(v.asked || []).join(", ") || "нет"}`).join("\n\n") || "нет"),
+    foreign ? "" : "Прошлое сообщение затронуло: " + ((state.focus || []).join(", ") || "—"),
+    foreign ? "" : "Твоё прошлое сообщение ему: " + (state.lastBot || "—"),
+    !foreign && (state.askedClose === now.day || state.askedClose === prevDay(now.day))
+      ? "Бот недавно спросил его, закончил ли он проходки на сегодня." : "",
+    admin ? "Бренды отчётов: " + (reportBrands(env).join(", ") || "—") + "\nKPI сейчас: " + JSON.stringify(kpi) +
+      "\nЗакупки сейчас: " + JSON.stringify(buys) : "",
+    (admin ? "Новое сообщение администратора:\n" : "Новое сообщение амбассадора:\n") + message,
+  ].filter(Boolean).join("\n\n");
+
+  const out = await askModel(env, intakePrompt(env) + (admin ? ADMIN_PROMPT : ""), input, "intake", INTAKE_SCHEMA, "low");
+
+  const questions = [];
+  const touched = [];
+  const warnings = [];
+  let changed = false; // были правки или удаления: отчёт надо обновить
+  for (const item of out.visits || []) {
+    let v = item.id ? byId.get(item.id.trim()) : null;
+    const note = (item.note || "").trim();
+    let mode = item.mode || "add";
+    if (v && mode !== "add" && !admin && v.created_day !== now.day) {
+      warnings.push(`${v.venue} (${v.date_label || v.date}): править и удалять можно только в день записи, старую проходку можно только дополнить.`);
+      if (mode === "delete") continue;
+      mode = "add";
+    }
+    if (mode === "delete") {
+      if (v) { v.deleted = 1; v.dirty = 0; await saveVisit(env, uid, v); byId.delete(v.id); changed = true; }
+      continue;
+    }
+    if (!v) {
+      if (!note && !item.venue) continue;
+      v = {
+        id: await nextId(env, uid), date: validDay(item.date) || now.day, date_label: "",
+        venue: (item.venue || "Заведение не названо").trim(), contact: "", shelf: "",
+        text: "", notes: [], asked: [], created_day: now.day, guest: item.guest === true,
+      };
+      v.date_label = (item.date_label || "").trim() || ruDate(v.date);
+      byId.set(v.id, v);
+    } else {
+      if (validDay(item.date)) v.date = item.date;
+      if (item.date_label && item.date_label.trim()) v.date_label = item.date_label.trim();
+      if (item.venue && item.venue.trim()) v.venue = item.venue.trim();
+      if (typeof item.guest === "boolean" && (admin || mode === "rewrite")) v.guest = item.guest;
+    }
+    if (item.contact && item.contact.trim()) v.contact = item.contact.trim();
+    if (item.shelf && item.shelf.trim()) v.shelf = item.shelf.trim();
+    if (mode === "rewrite" && note) v.notes = [];
+    if (note) v.notes.push({ at: now.day + " " + now.time, text: note });
+    v.dirty = 1; changed = true;
+    for (const q of admin ? [] : item.ask || []) {
+      if (questions.length >= MAX_QUESTIONS) break;
+      if (!q.text || v.asked.includes(q.n)) continue;
+      v.asked.push(q.n);
+      questions.push(q.text.trim());
+    }
+    await saveVisit(env, uid, v);
+    touched.push(v.id);
+  }
+
+  let answer = (out.reply || "").trim() || "Записал.";
+  if (warnings.length) answer += "\n\n" + warnings.join("\n");
+  if (questions.length) {
+    answer += "\n\nУточни, пожалуйста:\n" + questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
+  }
+
+  if (admin) {
+    const brands = reportBrands(env);
+    const canon = (b) => brands.find((x) => x.toLowerCase() === String(b || "").trim().toLowerCase());
+    let kpiChanged = false, buysChanged = false;
+    for (const k of out.kpi || []) {
+      const brand = canon(k.brand);
+      if (!brand || !/^\d{4}-\d{2}$/.test(k.month || "")) continue;
+      const row = ((kpi[k.month] = kpi[k.month] || {})[brand] = kpi[k.month][brand] || {});
+      for (const f of ["plan_kg", "plan_visits", "plan_reports", "fact_visits", "fact_reports", "share_rub"]) {
+        if (typeof k[f] === "number") { row[f] = k[f]; kpiChanged = true; }
+      }
+    }
+    for (const b of out.purchases || []) {
+      const brand = canon(b.brand);
+      if (!brand || !validDay(b.order_date) || !(b.venue || "").trim()) continue;
+      const venue = b.venue.trim();
+      const i = buys.findIndex((x) => x.brand === brand && x.order_date === b.order_date && x.venue.toLowerCase() === venue.toLowerCase());
+      if (b.action === "delete") { if (i >= 0) { buys.splice(i, 1); buysChanged = true; } continue; }
+      const row = i >= 0 ? buys[i] : { venue, order_date: b.order_date, brand };
+      for (const f of ["order_kg", "base_kg", "order_amd", "base_amd"]) if (typeof b[f] === "number") row[f] = b[f];
+      if (i < 0) buys.push(row);
+      buysChanged = true;
+    }
+    if (kpiChanged) await kvPut(env, "kpi:" + uid, JSON.stringify(kpi));
+    if (buysChanged) await kvPut(env, "buys:" + uid, JSON.stringify(buys));
+    if (kpiChanged || buysChanged) changed = true;
+  }
+
+  if (changed) state.stale = true;
+  if (foreign) { // администратор не трогает ход дня амбассадора
+    if (changed) { await putState(env, uid, state); answer += "\n\nЧтобы отчёты обновились сейчас, отправьте /report."; }
+    return answer;
+  }
+  if (touched.length) {
+    state.open = true; state.day = now.day; state.focus = touched;
+    if (state.askedClose !== now.day) state.askedClose = "";
+  }
+  if (out.close_day) {
+    state.open = false;
+    if (state.stale || !(await kvGet(env, "report:" + uid))) {
+      state.needReport = true; state.tries = 0;
+      answer += "\n\nДень закрыл. Отчёт пришлю файлами через пару минут.";
+    } else {
+      answer += "\n\nДень закрыл. Новых данных с прошлого отчёта нет, отчёт не менялся.";
+    }
+  }
+  state.lastBot = answer.slice(0, 1500);
+  await putState(env, uid, state);
+  return answer;
+}
+
+// ---------- Расписание ----------
+
+async function tick(env, uid, state, now) {
+  if (state.needReport) {
+    state.needReport = false; state.tries = (state.tries || 0) + 1;
+    await putState(env, uid, state);
+    try {
+      await buildAndSendReport(env, uid, now);
+    } catch (err) {
+      console.error("report error", err && err.stack ? err.stack : err);
+      const fresh = await getState(env, uid);
+      if (fresh.tries < 3) { fresh.needReport = true; await putState(env, uid, fresh); }
+      else await send(env, uid, "Отчёт собрать не получилось: " + shortError(err) + "\nПопробуй позже командой /report.");
+    }
+    return;
+  }
+  if (!state.open) return;
+  if (state.day === now.day && now.hour >= ASK_HOUR && state.askedClose !== now.day) {
+    state.askedClose = now.day;
+    state.lastBot = "Проходки на сегодня закончил? Если да, напиши «да», и я соберу отчёт. Если есть что добавить, наговори.";
+    await putState(env, uid, state);
+    await send(env, uid, state.lastBot);
+    return;
+  }
+  // до утра не ответил: закрываем день сами
+  if (state.day < now.day && now.hour >= AUTOCLOSE_HOUR) {
+    state.open = false; state.needReport = true; state.tries = 0;
+    await putState(env, uid, state);
+  }
+}
+
+// ---------- Отчёт ----------
+
+async function buildAndSendReport(env, uid, now) {
+  const all = await loadVisits(env, uid);
+  if (!all.length) return void await send(env, uid, "Проходок пока нет, отчёт собирать не из чего.");
+
+  const input = "Сегодня " + now.day + ". Проходки:\n\n" + all.map((v) =>
+    `[${v.id}]${v.dirty || !v.text ? " ПЕРЕПИСАТЬ" : ""}${v.guest ? " (контакт с гостями на смене, в число проходок не входит)" : ""}\n${v.venue} · ${v.date_label || v.date} · ${v.contact || "—"}\n` +
+    (v.shelf ? "Полка: " + v.shelf + "\n" : "") +
+    (v.dirty || !v.text ? "Заметки: " + visitNotes(v) : v.text)).join("\n\n");
+
+  const out = await askModel(env, reportPrompt(env), input, "report", REPORT_SCHEMA, "medium");
+
+  const byId = new Map(all.map((v) => [v.id, v]));
+  for (const item of out.visits || []) {
+    const v = byId.get(item.id);
+    if (!v || !(v.dirty || !v.text) || !item.text) continue;
+    v.text = item.text.trim(); v.dirty = 0;
+    await saveVisit(env, uid, v);
+  }
+  for (const v of all) if (!v.text) v.text = visitNotes(v); // модель пропустила: показываем заметки как есть
+
+  const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+  const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]")
+    .sort((a, b) => (a.order_date + a.venue + a.brand < b.order_date + b.venue + b.brand ? -1 : 1));
+  const html = renderReport(env, out, all, now, buys);
+  await kvPut(env, "report:" + uid, JSON.stringify({ at: now.day + " " + now.time, title: out.title }));
+
+  const name = (env.REPORT_FILE_PREFIX || "Gleb_Armenia") + "_" + now.day.slice(8) + "-" + now.day.slice(5, 7) + ".html";
+  const chats = [...new Set([uid, ...ids(env.REPORT_IDS)])];
+  await sendFile(env, chats, new Blob([html], { type: "text/html" }), name,
+    `Внутренний отчёт обновлён: ${countLabel(all)}, заведений ${new Set(all.map((v) => v.venue)).size}.`);
+
+  const state = await getState(env, uid);
+  state.stale = false;
+  await putState(env, uid, state);
+
+  // таблицы для брендов: отдельно, чтобы их сбой не мешал внутреннему отчёту
+  try {
+    await sendBrandReports(env, all, now, chats, kpi, buys);
+  } catch (err) {
+    console.error("brand report error", err && err.stack ? err.stack : err);
+    await send(env, uid, "Таблицы для брендов собрать не получилось: " + shortError(err) + "\nВнутренний отчёт отправлен. Повторить: /report");
+  }
+}
+
+async function sendFile(env, chats, blob, name, caption) {
+  for (const chat of chats) {
+    const form = new FormData();
+    form.append("chat_id", chat);
+    if (caption) form.append("caption", caption);
+    form.append("document", blob, name);
+    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendDocument`, { method: "POST", body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) console.error("sendDocument", chat, data.description || res.status);
+  }
+}
+
+// ---------- Таблицы для брендов (xlsx, лист за текущий месяц) ----------
+
+const BRANDS_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["contacts", "shelf", "brands"],
+  properties: {
+    contacts: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "master", "others"],
+      properties: { id: { type: "string" }, master: { type: "string" }, others: { type: "string" } } } },
+    shelf: { type: "array", items: { type: "object", additionalProperties: false,
+      required: ["venue", "brands", "format", "jars", "flavors", "ours"],
+      properties: { venue: { type: "string" }, brands: { type: "string" }, format: { type: "string" },
+        jars: { type: "string" }, flavors: { type: "string" }, ours: { type: "string" } } } },
+    brands: { type: "array", items: { type: "object", additionalProperties: false, required: ["brand", "visits", "replace"],
+      properties: {
+        brand: { type: "string" },
+        visits: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "showed", "result", "limit"],
+          properties: { id: { type: "string" }, showed: { type: "string" }, result: { type: "string" }, limit: { type: "string" } } } },
+        replace: { type: "array", items: { type: "object", additionalProperties: false,
+          required: ["venue", "theirs", "their_price", "ours", "our_price", "ready"],
+          properties: { venue: { type: "string" }, theirs: { type: "string" }, their_price: { type: "string" },
+            ours: { type: "string" }, our_price: { type: "string" }, ready: { type: "string" } } } },
+      } } },
+  },
+};
+
+function brandsPrompt(brands) {
+  return `Ты готовишь таблицы для отчётов брендам о работе амбассадора в Армении (компания Вектор Сигма).
+Бренды: ${brands.join(", ")}. Каждый бренд получает свой отчёт и читает только его.
+На входе проходки амбассадора за период.
+
+Верни JSON:
+- contacts: для каждой проходки id, master (мастер или сотрудник заведения с ролью, например
+  «Мосо, старший мастер»; пусто, если говорил не с мастером) и others (другие участники: гости, владельцы,
+  команда; пусто, если их не было).
+- shelf: по одной строке на заведение, где известна полка: venue, brands (какие бренды стоят, как сказал
+  амбассадор), format (тип заведения: кальян-бар, кальян-бар с кухней и т. п.), jars (сколько банок),
+  flavors (сколько вкусов), ours (есть ли на полке наши бренды; пусто, если неизвестно).
+  Заведения без сведений о полке не включай.
+- brands: для каждого бренда из списка:
+  - visits: строка на КАЖДУЮ проходку периода: id; showed — что показывал по этому бренду (вкусы,
+    образцы), а если бренд не показывал: «Изучение точки», «Обсуждение ассортимента» или «Контакт на смене»;
+    result — результат для этого бренда в 1–3 предложениях: реакция, сравнения, что попросили, о чём
+    договорились; если по бренду ничего не было, то что узнали о точке полезного для бренда;
+    limit — что ограничивает закупку (бюджет, решает другой человек, сезон), иначе пусто.
+  - replace: только если обсуждали замену чужой позиции на вкус этого бренда: venue, theirs (чужой бренд
+    и вкус), their_price, ours (наш бренд и вкус), our_price, ready (готовы ли менять и что мешает).
+    Цены только если названы. Если замену не обсуждали, пустой список.
+
+Правила: только факты из проходок, ничего не додумывай. В строках бренда не упоминай интерес заведения
+к другим брендам из списка. Деловой русский язык, без разметки.`;
+}
+
+async function sendBrandReports(env, all, now, chats, kpi, buys) {
+  const brands = reportBrands(env);
+  if (!brands.length) return;
+  const month = all.map((v) => v.date.slice(0, 7)).sort().pop(); // месяц самой свежей проходки
+  const list = all.filter((v) => v.date.slice(0, 7) === month).sort((a, b) => (a.date + a.id < b.date + b.id ? -1 : 1));
+  if (!list.length) return;
+
+  const input = "Проходки за период:\n\n" + list.map((v) =>
+    `[${v.id}] ${v.venue} · ${v.date_label || v.date} · ${v.contact || "—"}${v.guest ? " · контакт с гостями на смене" : ""}\n` +
+    (v.shelf ? "Полка: " + v.shelf + "\n" : "") + v.text).join("\n\n");
+  const out = await askModel(env, brandsPrompt(brands), input, "brands", BRANDS_SCHEMA, "medium");
+
+  const y = Number(month.slice(0, 4)), m = Number(month.slice(5, 7));
+  const from = `01.${month.slice(5, 7)}.${y}`;
+  const to = m === 12 ? `01.01.${y + 1}` : `01.${String(m + 1).padStart(2, "0")}.${y}`;
+  const contacts = new Map((out.contacts || []).map((c) => [c.id, c]));
+  const head = (cells) => cells.map((c) => ({ v: c, s: 1 }));
+  const num = (v) => (typeof v === "number" ? { v, s: 0, t: "n" } : { v: "", s: 0 });
+  const txt = (v) => ({ v, s: 0 });
+  const band = (text, s) => ({ merge: true, cells: [{ v: text, s }] });
+
+  for (const brand of brands) {
+    const data = (out.brands || []).find((b) => b.brand.trim().toLowerCase() === brand.toLowerCase()) || { visits: [], replace: [] };
+    const rows = new Map(data.visits.map((r) => [r.id, r]));
+    const sheet = [
+      band(`${brand} · Итоги за ${from}–${to}`, 2),
+      band(`Период открыт. На ${ruDate(now.day)} зафиксировано: ${countLabel(list)}. Итоги KPI и вознаграждение подводятся в конце месяца.`, 0),
+    ];
+    // KPI и выплата: план и факт вносит администратор, прирост считается по закупкам
+    const k = (kpi[month] || {})[brand];
+    const mine = buys.filter((b) => b.brand === brand && b.order_date.slice(0, 7) === month);
+    const gain = (b) => (typeof b.order_kg === "number" && typeof b.base_kg === "number" ? Math.max(0, round3(b.order_kg - b.base_kg)) : null);
+    if (k) {
+      const r = sheet.length + 2; // первая строка показателей
+      const line = (name, w, plan, fact, n) => ({ cells: [txt(name), num(w), num(plan), num(fact),
+        typeof plan === "number" && plan > 0 && typeof fact === "number" ? { v: `B${n}*D${n}/C${n}`, s: 0, t: "f" } : txt("")] });
+      sheet.push(
+        { cells: head(["Показатель", "Вес", "План", "Факт", "Вклад в итог KPI"]) },
+        line("Прирост заказов, кг", KPI_WEIGHTS.kg, k.plan_kg, round3(mine.reduce((n, b) => n + (gain(b) || 0), 0)), r),
+        line("Проходки", KPI_WEIGHTS.visits, k.plan_visits, typeof k.fact_visits === "number" ? k.fact_visits : list.filter((v) => !v.guest).length, r + 1),
+        line("Недельные отчёты", KPI_WEIGHTS.reports, k.plan_reports, k.fact_reports, r + 2),
+        { cells: [{ v: "Итого", s: 1 }, num(1), txt(""), txt(""), { v: `SUM(E${r}:E${r + 2})`, s: 1, t: "f" }] });
+      const money = mine.filter((b) => typeof b.order_amd === "number" && typeof b.base_amd === "number");
+      if (typeof k.share_rub === "number" || money.length) {
+        sheet.push(band("Выплата (предварительно, период открыт)", 1));
+        if (typeof k.share_rub === "number") sheet.push({ cells: [txt(`Доля ${brand}, ₽`), num(k.share_rub)] });
+        if (money.length) sheet.push({ cells: [txt("Бонус Вектор Сигма, AMD"),
+          num(Math.round(Math.max(0, money.reduce((n, b) => n + b.order_amd - b.base_amd, 0)) * BONUS_RATE * 100) / 100)] });
+      }
+    }
+    sheet.push(
+      band(`Проходки ${ruDate(list[0].date).slice(0, 5)}–${ruDate(list[list.length - 1].date)}`, 1),
+      { cells: head(["Дата", "Заведение", "Мастер", "Другие участники", "Что показывал", "Результат", "Ограничение"]) },
+      ...list.map((v) => {
+        const c = contacts.get(v.id) || { master: v.contact, others: "" };
+        const r = rows.get(v.id) || { showed: "", result: v.text, limit: "" };
+        return { cells: [v.date_label || ruDate(v.date), v.venue, c.master, c.others, r.showed, r.result, r.limit].map((x) => ({ v: x, s: 0 })) };
+      }));
+    if ((out.shelf || []).length) {
+      sheet.push(band("Полка заведения", 1),
+        { cells: head(["Заведение", "Бренд", "Формат", "Банок на полке", "Вкусов", "Наш или чужой"]) },
+        ...out.shelf.map((r) => ({ cells: [r.venue, r.brands, r.format, r.jars, r.flavors, r.ours].map((x) => ({ v: x, s: 0 })) })));
+    }
+    if ((data.replace || []).length) {
+      sheet.push(band("Что можно заменить", 1),
+        { cells: head(["Заведение", "Чужой бренд и вкус", "Его цена", "Наш бренд и вкус", "Наша цена", "Готовы менять"]) },
+        ...data.replace.map((r) => ({ cells: [r.venue, r.theirs, r.their_price, r.ours, r.our_price, r.ready].map((x) => ({ v: x, s: 0 })) })));
+    }
+    if (mine.length) {
+      sheet.push(band("Закупки с визитов", 1),
+        { cells: head(["Заведение", "Дата заказа", `Среднемесячная база заказов по бренду ${brand}, кг`, `Прирост по бренду ${brand}, кг`]) },
+        ...mine.map((b) => ({ cells: [txt(b.venue), txt(ruDate(b.order_date)), num(b.base_kg), num(gain(b))] })));
+    }
+    const bytes = buildXlsx(`${from}-${to}`, sheet, [39.7, 27.7, 24.7, 28.7, 44.7, 55.7, 33.7, 19.7]);
+    await sendFile(env, chats,
+      new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+      `${brand}_Армения_${month}.xlsx`, (`Отчёт для ${brand} за ${from}–${to}.` + (k ? "" : " План KPI на месяц не задан, блока KPI нет.") + (mine.length ? "" : " Закупок с визитов за месяц не внесено.")));
+  }
+}
+
+// Минимальный xlsx без библиотек: один лист, строки-тексты, жирные заголовки, перенос текста
+function buildXlsx(sheetName, rows, widths) {
+  const x = (t) => esc(t).replace(/"/g, "&quot;").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  const col = (i) => String.fromCharCode(65 + i);
+  const last = col(widths.length - 1);
+  const merges = [];
+  const body = rows.map((row, i) => {
+    const n = i + 1;
+    if (row.merge) merges.push(`<mergeCell ref="A${n}:${last}${n}"/>`);
+    return `<row r="${n}">` + row.cells.map((c, j) =>
+      c.v === "" || c.v == null ? "" :
+      c.t === "n" ? `<c r="${col(j)}${n}" s="${c.s}"><v>${Number(c.v)}</v></c>` :
+      c.t === "f" ? `<c r="${col(j)}${n}" s="${c.s}"><f>${x(c.v)}</f></c>` :
+      `<c r="${col(j)}${n}" t="inlineStr" s="${c.s}"><is><t xml:space="preserve">${x(c.v)}</t></is></c>`).join("") + `</row>`;
+  }).join("");
+  const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const files = {
+    "[Content_Types].xml": X + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+    "_rels/.rels": X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    "xl/workbook.xml": X + `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${x(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+    "xl/styles.xml": X + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+    "xl/worksheets/sheet1.xml": X + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>` +
+      widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("") +
+      `</cols><sheetData>${body}</sheetData>` +
+      (merges.length ? `<mergeCells count="${merges.length}">${merges.join("")}</mergeCells>` : "") + `</worksheet>`,
+  };
+  return zipStore(files);
+}
+
+// ZIP без сжатия
+function zipStore(files) {
+  const enc = new TextEncoder();
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; table[n] = c >>> 0; }
+  const crc32 = (b) => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = table[(c ^ b[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunks = []; const central = []; let offset = 0;
+  const push = (arr, u8) => { arr.push(u8); return u8.length; };
+  for (const [name, text] of Object.entries(files)) {
+    const nameB = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true); local.setUint16(4, 20, true); local.setUint16(6, 0x0800, true);
+    local.setUint16(10, 0, true); local.setUint16(12, 0x21, true);
+    local.setUint32(14, crc, true); local.setUint32(18, data.length, true); local.setUint32(22, data.length, true);
+    local.setUint16(26, nameB.length, true);
+    const cd = new DataView(new ArrayBuffer(46));
+    cd.setUint32(0, 0x02014b50, true); cd.setUint16(4, 20, true); cd.setUint16(6, 20, true); cd.setUint16(8, 0x0800, true);
+    cd.setUint16(14, 0x21, true);
+    cd.setUint32(16, crc, true); cd.setUint32(20, data.length, true); cd.setUint32(24, data.length, true);
+    cd.setUint16(28, nameB.length, true); cd.setUint32(42, offset, true);
+    central.push(new Uint8Array(cd.buffer), nameB);
+    offset += push(chunks, new Uint8Array(local.buffer)) + push(chunks, nameB) + push(chunks, data);
+  }
+  const cdSize = central.reduce((n, c) => n + c.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, central.length / 2, true); end.setUint16(10, central.length / 2, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  const all = [...chunks, ...central, new Uint8Array(end.buffer)];
+  const out = new Uint8Array(all.reduce((n, c) => n + c.length, 0));
+  let pos = 0; for (const c of all) { out.set(c, pos); pos += c.length; }
+  return out;
+}
+
+function renderReport(env, r, all, now, buys) {
+  const fmt = (n) => (typeof n === "number" ? String(round3(n)).replace(".", ",") : "—");
+  const gain = (b) => (typeof b.order_kg === "number" && typeof b.base_kg === "number" ? Math.max(0, b.order_kg - b.base_kg) : null);
+  const orders = !buys.length ? "" : `<h2 id="orders">Закупки с визитов</h2>` +
+    `<p><b>Общий зачтённый прирост: ${fmt(buys.reduce((n, b) => n + (gain(b) || 0), 0))} кг</b></p>` +
+    `<div style="overflow:auto"><table><tr><th>Точка</th><th>Дата заказа</th><th>Бренд</th><th>Заказ, кг</th><th>База, кг</th><th>Δ, кг</th><th>В зачёт, кг</th></tr>` +
+    buys.map((b) => `<tr><td>${esc(b.venue)}</td><td>${esc(ruDate(b.order_date))}</td><td>${esc(b.brand)}</td><td>${fmt(b.order_kg)}</td><td>${fmt(b.base_kg)}</td>` +
+      `<td>${gain(b) === null ? "—" : fmt(b.order_kg - b.base_kg)}</td><td>${fmt(gain(b))}</td></tr>`).join("") + `</table></div>`;
+  const dat = env.AMBASSADOR_NAME_DAT || "Глебу";
+  const name = env.AMBASSADOR_NAME || "Глеб";
+  const groups = new Map();
+  for (const v of [...all].sort((a, b) => (a.date + a.id < b.date + b.id ? -1 : 1))) {
+    if (!groups.has(v.venue)) groups.set(v.venue, []);
+    groups.get(v.venue).push(v);
+  }
+  const venues = [...groups.entries()].map(([venue, list]) => {
+    const shelf = [...list].reverse().find((v) => v.shelf);
+    return `<article><h3>${esc(venue)}</h3>` +
+      (shelf ? `<p><b>Полка по уточнению ${esc(name === "Глеб" ? "Глеба" : name)}.</b> ${esc(shelf.shelf)}</p>` : "") +
+      list.map((v) => `<p><small>${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}</small><br>${esc(v.text)}</p>`).join("") +
+      `</article>`;
+  }).join("");
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:4vw;background:#faf8f3;color:#243833;font:17px/1.6 system-ui}h1,h2,h3{line-height:1.15}h1{font: bold clamp(38px,6vw,67px)/1.05 Georgia;margin:.35em 0}h2{border-top:2px solid #276554;padding-top:22px;margin-top:45px}h3{margin-bottom:5px}p{margin:.5em 0 1em}small{color:#536a62}nav a{display:inline-block;margin:5px 16px 5px 0;color:#186247}article{padding:10px 0;border-bottom:1px solid #d5dad3}aside{background:#e2eee6;padding:20px;border-radius:6px}li{margin:10px 0}table{border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #d5dad3}</style></head><body>` +
+    `<header><small>Вектор Сигма · Армения · ${esc(ruDateLong(now.day))}</small><h1>${esc(r.title)}</h1><p>${esc(r.subtitle)}</p></header>` +
+    `<nav><a href="#summary">Краткие выводы</a><a href="#tasks">Задачи</a><a href="#venues">По заведениям</a></nav>` +
+    `<h2 id="summary">Executive summary</h2><aside>${esc(r.lead)}</aside>` +
+    (r.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("") +
+    `<h2 id="tasks">Что поручить ${esc(dat)}</h2><ol>` +
+    (r.tasks || []).map((t) => `<li><b>${esc(t.title)}</b> ${esc(t.text)}</li>`).join("") + `</ol>` +
+    orders + `<h2 id="venues">По заведениям</h2>${venues}` +
+    `<p><small>Источники: голосовые и текстовые отчёты амбассадора в боте, проходки до AM26-020 — из отчёта от 7 декабря 2026. Обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану.</small></p></body></html>`;
+}
+
+// ---------- OpenAI ----------
+
+async function askModel(env, instructions, input, name, schema, effort) {
+  if (env.EXTRA_PROMPT) instructions += "\n\nДополнительно:\n" + env.EXTRA_PROMPT;
+  const body = {
+    model: env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+    instructions, input, store: false,
+    text: { format: { type: "json_schema", name, schema, strict: true } },
+    reasoning: { effort },
+  };
+  let { res, data } = await openai(env, body);
+  if (res.status === 400) { // модель без настройки рассуждений
+    delete body.reasoning;
+    ({ res, data } = await openai(env, body));
+  }
+  if (!res.ok) throw new Error("OpenAI " + res.status + ": " + ((data.error && data.error.message) || "ошибка"));
+  const text = outputText(data);
+  if (!text) throw new Error("OpenAI вернул пустой ответ");
+  try { return JSON.parse(text); } catch (e) { throw new Error("OpenAI вернул не JSON"); }
+}
+
+async function openai(env, body) {
+  const res = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + env.OPENAI_KEY },
+    body: JSON.stringify(body),
+  });
+  return { res, data: await res.json().catch(() => ({})) };
+}
+
+function outputText(data) {
+  if (typeof data.output_text === "string" && data.output_text.trim()) return data.output_text.trim();
+  const chunks = [];
+  for (const item of data.output || []) {
+    if (item.type !== "message") continue;
+    for (const c of item.content || []) if (c.type === "output_text" && c.text) chunks.push(c.text);
+  }
+  return chunks.join("\n").trim();
+}
+
+// ---------- Расшифровка: Whisper на Workers AI ----------
+
+async function transcribe(env, fileId) {
+  const info = await tg(env, "getFile", { file_id: fileId });
+  if (!info.ok || !info.result.file_path) throw new Error("Telegram не отдал файл");
+  const res = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${info.result.file_path}`);
+  if (!res.ok) throw new Error("не скачался файл из Telegram (" + res.status + ")");
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const input = { audio: toBase64(bytes), language: "ru", vad_filter: true };
+  const hint = env.WHISPER_HINT || env.BRANDS;
+  if (hint) input.initial_prompt = hint;
+  const out = await env.AI.run(WHISPER_MODEL, input);
+  return String((out && out.text) || "").trim();
+}
+
+function toBase64(bytes) {
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+// ---------- База (D1) ----------
+
+let dbReady = false;
+async function initDb(env) {
+  if (dbReady) return;
+  if (!env.DB) throw new Error("нет привязки базы DB");
+  await env.DB.batch([
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS visits (uid TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (uid, id))"),
+    env.DB.prepare("DELETE FROM seen WHERE ts < ?").bind(Date.now() - 3 * 86400000),
+  ]);
+  dbReady = true;
+}
+
+async function kvGet(env, k) {
+  const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(k).first();
+  return row ? row.v : null;
+}
+async function kvPut(env, k, v) {
+  await env.DB.prepare("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(k, v).run();
+}
+async function getState(env, uid) {
+  const raw = await kvGet(env, "state:" + uid);
+  return raw ? JSON.parse(raw) : { open: false, day: "", askedClose: "", needReport: false, tries: 0, focus: [], lastBot: "" };
+}
+async function putState(env, uid, state) { await kvPut(env, "state:" + uid, JSON.stringify(state)); }
+
+async function loadVisits(env, uid) {
+  const rows = await env.DB.prepare("SELECT data FROM visits WHERE uid = ? ORDER BY id").bind(uid).all();
+  return (rows.results || []).map((r) => JSON.parse(r.data)).filter((v) => !v.deleted);
+}
+async function saveVisit(env, uid, v) {
+  await env.DB.prepare("INSERT INTO visits (uid, id, data) VALUES (?, ?, ?) ON CONFLICT(uid, id) DO UPDATE SET data = excluded.data")
+    .bind(uid, v.id, JSON.stringify(v)).run();
+}
+async function nextId(env, uid) {
+  const row = await env.DB.prepare(
+    "INSERT INTO kv (k, v) VALUES (?, '1') ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + 1 RETURNING v")
+    .bind("seq:" + uid).first();
+  return ID_PREFIX + String(row.v).padStart(3, "0");
+}
+function notesList(v) {
+  const notes = (v.notes || []).map((n) => `- ${n.at.slice(11)}: ${n.text}`);
+  if (!notes.length && v.text) notes.push("- " + v.text);
+  return notes.join("\n");
+}
+function visitNotes(v) {
+  const notes = (v.notes || []).map((n) => n.text);
+  if (!notes.length && v.text) notes.push(v.text);
+  return notes.join(" / ");
+}
+
+// Загрузка проходок из прежнего отчёта человеку с номером id (только если у него ещё пусто)
+async function seed(env, uid) {
+  await initDb(env);
+  if (!uid || !ids(env.ALLOWED_IDS).includes(uid)) return { ok: false, error: "укажите id из ALLOWED_IDS: /seed?key=…&id=номер" };
+  const had = await env.DB.prepare("SELECT count(*) AS c FROM visits WHERE uid = ?").bind(uid).first();
+  if (had.c) return { ok: false, error: "у этого номера уже есть проходки; сначала /reset в боте" };
+  let max = 0;
+  for (const s of SEED_VISITS) {
+    await saveVisit(env, uid, { ...s, notes: [], asked: [], created_day: "", dirty: 0 });
+    max = Math.max(max, Number(s.id.slice(ID_PREFIX.length)) || 0);
+  }
+  await kvPut(env, "seq:" + uid, String(max));
+  await putState(env, uid, await getState(env, uid));
+  return { ok: true, loaded: SEED_VISITS.length, next: ID_PREFIX + String(max + 1).padStart(3, "0") };
+}
+
+// ---------- Telegram ----------
+
 async function tg(env, method, body) {
   const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
   if (!data.ok) console.error("telegram", method, data.description || res.status);
   return data;
 }
 
-// Отправка текста; длинный текст режется на части по границам строк
 async function send(env, chatId, text, replyTo) {
   let last = null;
   const parts = splitText(String(text || "").trim() || "(пусто)", TG_LIMIT);
   for (let i = 0; i < parts.length; i++) {
     const body = { chat_id: chatId, text: parts[i] };
-    if (replyTo && i === 0) {
-      body.reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
-    }
+    if (replyTo && i === 0) body.reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
     const data = await tg(env, "sendMessage", body);
     if (data.ok) last = data.result;
   }
   return last;
 }
 
-// Расшифровка сворачиваемой цитатой, чтобы можно было сверить с саммари
 async function sendTranscript(env, chatId, transcript) {
   const max = 3500;
   const cut = transcript.length > max ? transcript.slice(0, max) + "…" : transcript;
   await tg(env, "sendMessage", {
-    chat_id: chatId,
-    parse_mode: "HTML",
-    text: "Расшифровка:\n<blockquote expandable>" + escapeHtml(cut) + "</blockquote>",
+    chat_id: chatId, parse_mode: "HTML",
+    text: "Расшифровка:\n<blockquote expandable>" + esc(cut) + "</blockquote>",
   });
 }
 
@@ -179,106 +1007,51 @@ function splitText(text, limit) {
   return parts;
 }
 
-// ---------- Расшифровка: Whisper на Workers AI ----------
-
-async function transcribe(env, fileId) {
-  const info = await tg(env, "getFile", { file_id: fileId });
-  if (!info.ok || !info.result.file_path) throw new Error("Telegram не отдал файл");
-  const res = await fetch(
-    `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${info.result.file_path}`);
-  if (!res.ok) throw new Error("не скачался файл из Telegram (" + res.status + ")");
-  const bytes = new Uint8Array(await res.arrayBuffer());
-
-  const input = { audio: toBase64(bytes), language: "ru", vad_filter: true };
-  if (env.WHISPER_HINT) input.initial_prompt = env.WHISPER_HINT;
-  const out = await env.AI.run(WHISPER_MODEL, input);
-  return String((out && out.text) || "").trim();
-}
-
-function toBase64(bytes) {
-  let binary = "";
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
-  }
-  return btoa(binary);
-}
-
-// ---------- Саммари: OpenAI ----------
-
-async function summarize(env, report) {
-  let instructions = SUMMARY_PROMPT;
-  if (env.EXTRA_PROMPT) instructions += "\n\nДополнительно:\n" + env.EXTRA_PROMPT;
-
-  const res = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + env.OPENAI_KEY,
-    },
-    body: JSON.stringify({
-      model: env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
-      instructions,
-      input: "Отчёт амбассадора:\n\n" + report,
-      store: false,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error("OpenAI " + res.status + ": " +
-      ((data.error && data.error.message) || "ошибка"));
-  }
-  const text = outputText(data);
-  if (!text) throw new Error("OpenAI вернул пустой ответ");
-  return text;
-}
-
-function outputText(data) {
-  if (typeof data.output_text === "string" && data.output_text.trim()) {
-    return data.output_text.trim();
-  }
-  const chunks = [];
-  for (const item of data.output || []) {
-    if (item.type !== "message") continue;
-    for (const c of item.content || []) {
-      if (c.type === "output_text" && c.text) chunks.push(c.text);
-    }
-  }
-  return chunks.join("\n").trim();
-}
-
-// ---------- Служебное ----------
-
 async function setup(url, env) {
   const hook = await tg(env, "setWebhook", {
-    url: url.origin + "/webhook",
-    secret_token: env.WEBHOOK_SECRET,
-    allowed_updates: ["message"],
-    drop_pending_updates: true,
+    url: url.origin + "/webhook", secret_token: env.WEBHOOK_SECRET,
+    allowed_updates: ["message"], drop_pending_updates: true,
+    max_connections: 1, // сообщения обрабатываются по одному, по порядку
   });
   const commands = await tg(env, "setMyCommands", {
     commands: [
       { command: "start", description: "Как пользоваться" },
+      { command: "report", description: "Собрать отчёт сейчас" },
       { command: "id", description: "Мой номер" },
     ],
   });
   return { version: CODE_VERSION, webhook: hook, commands: commands.ok === true };
 }
 
-function allowedIds(env) {
-  return String(env.ALLOWED_IDS || "").split(/[\s,;]+/).filter(Boolean);
-}
+// ---------- Служебное ----------
 
-function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function localNow() {
+  const d = new Date(Date.now() + TZ_HOURS * 3600000);
+  const iso = d.toISOString();
+  return {
+    day: iso.slice(0, 10), time: iso.slice(11, 16), hour: d.getUTCHours(),
+    weekday: ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"][d.getUTCDay()],
+  };
 }
-
-function shortError(err) {
-  return String((err && err.message) || err).slice(0, 300);
+function prevDay(day) {
+  return new Date(Date.parse(day + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
 }
-
+function validDay(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s || "") ? s : ""; }
+function ruDate(day) { return day ? day.slice(8) + "." + day.slice(5, 7) + "." + day.slice(0, 4) : ""; }
+function ruDateLong(day) {
+  const m = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+  return Number(day.slice(8)) + " " + m[Number(day.slice(5, 7)) - 1] + " " + day.slice(0, 4);
+}
+// «7 внешних проходок + 1 контакт с гостями»: контакты с гостями в проходки не считаются
+function countLabel(list) {
+  const guests = list.filter((v) => v.guest).length;
+  return `внешних проходок ${list.length - guests}` + (guests ? `, контактов с гостями ${guests}` : "");
+}
+function reportBrands(env) { return String(env.REPORT_BRANDS || "").split(",").map((b) => b.trim()).filter(Boolean); }
+function round3(n) { return Math.round(n * 1000) / 1000; }
+function ids(value) { return String(value || "").split(/[\s,;]+/).filter(Boolean); }
+function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+function shortError(err) { return String((err && err.message) || err).slice(0, 300); }
 function json(obj) {
-  return new Response(JSON.stringify(obj, null, 2), {
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
+  return new Response(JSON.stringify(obj, null, 2), { headers: { "content-type": "application/json; charset=utf-8" } });
 }
