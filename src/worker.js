@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.6 · 21";
+const CODE_VERSION = "3.7 · 22";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -321,6 +321,14 @@ export default {
         if (url.pathname === "/setup") return json(await setup(url, env));
         return json(await seed(env, url.searchParams.get("id")));
       }
+      // отчёт внутри Telegram: страница-оболочка и сам отчёт, который отдаётся только своим
+      if (url.pathname === "/app" && request.method === "GET") {
+        return new Response(APP_SHELL, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+      }
+      if (url.pathname === "/app/report" && request.method === "POST") {
+        const page = await appReport(env, await request.text());
+        return new Response(page.body, { status: page.status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+      }
       if (url.pathname === "/check") {
         let db = false;
         try { await initDb(env); db = true; } catch (e) { db = shortError(e); }
@@ -454,13 +462,61 @@ async function handleUpdate(update, env) {
 }
 
 // Кнопки под полем ввода: подтверждение черновика, выгрузка отчётов, конец дня
-const BTN = { html: "📄 HTML-отчёт", all: "📦 Все отчёты", yes: "✅ Да, всё верно", no: "✖️ Отмена", done: "🏁 Проходки на сегодня закончил" };
+const BTN = { app: "📱 Открыть отчёт", html: "📄 HTML-отчёт", all: "📦 Все отчёты", yes: "✅ Да, всё верно", no: "✖️ Отмена", done: "🏁 Проходки на сегодня закончил" };
 function brandBtn(brand) { return "📊 " + brand; }
 function keyboard(env, admin, pending) {
   if (pending) return { keyboard: [[{ text: BTN.yes }], [{ text: BTN.no }]], resize_keyboard: true };
-  if (admin) return { keyboard: [[{ text: BTN.html }, ...reportBrands(env).map((b) => ({ text: brandBtn(b) }))], [{ text: BTN.all }]], resize_keyboard: true };
-  return { keyboard: [[{ text: BTN.done }]], resize_keyboard: true };
+  const app = String(env.APP_URL || "").trim() ? [[{ text: BTN.app, web_app: { url: String(env.APP_URL).trim() } }]] : [];
+  if (admin) return { keyboard: [...app, [{ text: BTN.html }, ...reportBrands(env).map((b) => ({ text: brandBtn(b) }))], [{ text: BTN.all }]], resize_keyboard: true };
+  return { keyboard: [[{ text: BTN.done }], ...app], resize_keyboard: true };
 }
+// Оболочка мини-приложения: берёт у Telegram подпись «кто открыл» и по ней запрашивает отчёт.
+const APP_SHELL = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Отчёт</title>
+<style>body{margin:0;font:16px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;background:#f8f7f2;color:#22362f;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center}p{max-width:320px;padding:24px}</style>
+<script src="https://telegram.org/js/telegram-web-app.js"></script></head><body><p id="m">Открываю отчёт…</p><script>
+(function () {
+  var m = document.getElementById("m"), tg = window.Telegram && window.Telegram.WebApp;
+  if (!tg || !tg.initData) { m.textContent = "Этот отчёт открывается только кнопкой «Открыть отчёт» в боте."; return; }
+  try { tg.ready(); tg.expand(); } catch (e) {}
+  fetch("/app/report", { method: "POST", body: tg.initData })
+    .then(function (r) { return r.text().then(function (t) { return { ok: r.ok, t: t }; }); })
+    .then(function (x) { if (!x.ok) { m.textContent = x.t; return; } document.open(); document.write(x.t); document.close(); })
+    .catch(function () { m.textContent = "Не получилось загрузить отчёт. Закройте окно и нажмите кнопку ещё раз."; });
+})();
+</script></body></html>`;
+
+// Проверка подписи Telegram: её нельзя подделать без токена бота, поэтому пересланная ссылка у чужого не откроется.
+async function appUser(env, initData) {
+  const params = new URLSearchParams(initData || "");
+  const hash = params.get("hash") || "";
+  if (!hash || !env.BOT_TOKEN) return null;
+  const check = [...params.entries()].filter(([k]) => k !== "hash").map(([k, v]) => k + "=" + v).sort().join("\n");
+  const enc = new TextEncoder();
+  const hmac = async (key, text) => new Uint8Array(await crypto.subtle.sign("HMAC",
+    await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), enc.encode(text)));
+  const sig = await hmac(await hmac(enc.encode("WebAppData"), env.BOT_TOKEN), check);
+  const hex = [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+  let diff = hex.length ^ hash.length;
+  for (let i = 0; i < hex.length; i++) diff |= hex.charCodeAt(i) ^ (hash.charCodeAt(i) || 0);
+  if (diff) return null;
+  if (Math.abs(Date.now() / 1000 - Number(params.get("auth_date") || 0)) > 86400) return null;
+  try { return String(JSON.parse(params.get("user") || "{}").id || "") || null; } catch (e) { return null; }
+}
+
+async function appReport(env, initData) {
+  const who = await appUser(env, initData);
+  if (!who) return { status: 403, body: "Не удалось подтвердить, кто открывает отчёт. Закройте окно и нажмите кнопку «Открыть отчёт» в боте ещё раз." };
+  const allowed = new Set([...ids(env.ADMIN_IDS), ...ids(env.REPORT_IDS), ...ids(env.ALLOWED_IDS)]);
+  if (!allowed.has(who)) { console.log("app denied", who); return { status: 403, body: "У вас нет доступа к этому отчёту." }; }
+  await initDb(env);
+  const uid = ambassadorId(env);
+  const all = uid ? await loadVisits(env, uid) : [];
+  if (!all.length) return { status: 200, body: "Проходок пока нет." };
+  const sum = JSON.parse((await kvGet(env, "sum:" + uid)) || "{}");
+  console.log("app opened", who);
+  return { status: 200, body: renderReport(env, { days: sum.days || {}, weeks: sum.weeks || {} }, all, localNow(), await loadKpi(env, uid), await loadBuys(env, uid)) };
+}
+
 const YES_WORDS = ["да", "да, всё верно", "да всё верно", "да, все верно", "да все верно", "всё так", "все так", "всё верно", "все верно", "верно", "да, верно", "ок", "окей", "записывай", "да, записывай", "подтверждаю", "удаляй", "да, удаляй"];
 const NO_WORDS = ["отмена", "отмени", "отменить", "не надо", "не записывай", "не удаляй", "нет, не надо"];
 function plain(text) { return String(text || "").trim().toLowerCase().replace(/^[^a-zа-яё0-9]+/i, "").replace(/[.!\s]+$/, ""); }
