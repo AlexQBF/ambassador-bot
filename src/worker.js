@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "2.7 · 11";
+const CODE_VERSION = "2.8 · 12";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -749,6 +749,7 @@ async function buildAndSendReport(env, uid, now, chats) {
     (v.shelf ? "Полка: " + v.shelf + "\n" : "") +
     (v.dirty || !v.text ? "Заметки: " + visitNotes(v) : v.text)).join("\n\n");
 
+  const fresh = new Set(all.filter((v) => v.dirty || !v.text).map((v) => v.id)); // что изменилось с прошлого отчёта
   const out = await askModel(env, reportPrompt(env), input, "report", REPORT_SCHEMA, "medium");
 
   const byId = new Map(all.map((v) => [v.id, v]));
@@ -763,7 +764,7 @@ async function buildAndSendReport(env, uid, now, chats) {
   const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
   const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]")
     .sort((a, b) => (a.order_date + a.venue + a.brand < b.order_date + b.venue + b.brand ? -1 : 1));
-  const html = renderReport(env, out, all, now, buys);
+  const html = renderReport(env, out, all, now, buys, fresh);
   await kvPut(env, "report:" + uid, JSON.stringify({ at: now.day + " " + now.time, title: out.title }));
 
   const name = (env.REPORT_FILE_PREFIX || "Gleb_Armenia") + "_" + now.day.slice(8) + "-" + now.day.slice(5, 7) + ".html";
@@ -1068,7 +1069,7 @@ function zipStore(files) {
   return out;
 }
 
-function renderReport(env, r, all, now, buys) {
+function renderReport(env, r, all, now, buys, fresh) {
   const fmt = (n) => (typeof n === "number" ? String(round3(n)).replace(".", ",") : "—");
   const gain = (b) => (typeof b.order_kg === "number" && typeof b.base_kg === "number" ? Math.max(0, b.order_kg - b.base_kg) : null);
   const orders = !buys.length ? "" : `<h2 id="orders">Закупки с визитов</h2>` +
@@ -1078,27 +1079,50 @@ function renderReport(env, r, all, now, buys) {
       `<td>${gain(b) === null ? "—" : fmt(b.order_kg - b.base_kg)}</td><td>${fmt(gain(b))}</td></tr>`).join("") + `</table></div>`;
   const dat = env.AMBASSADOR_NAME_DAT || "Глебу";
   const name = env.AMBASSADOR_NAME || "Глеб";
+  // заведения: сверху те, где были последними; внутри заведения свежая проходка первой
   const groups = new Map();
-  for (const v of [...all].sort((a, b) => (a.date + a.id < b.date + b.id ? -1 : 1))) {
+  for (const v of [...all].sort((a, b) => (a.date + a.id > b.date + b.id ? -1 : 1))) {
     if (!groups.has(v.venue)) groups.set(v.venue, []);
     groups.get(v.venue).push(v);
   }
-  const venues = [...groups.entries()].map(([venue, list]) => {
-    const shelf = [...list].reverse().find((v) => v.shelf);
-    return `<article><h3>${esc(venue)}</h3>` +
+  const entries = [...groups.entries()];
+  const anchor = new Map(entries.map(([venue], i) => [venue, "z" + (i + 1)]));
+  const plural = (n) => (n % 10 === 1 && n % 100 !== 11 ? "проходка" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "проходки" : "проходок");
+  const months = [...new Set(all.map((v) => v.date.slice(0, 7)))].sort().reverse();
+  const venues = entries.map(([venue, list]) => {
+    const shelf = list.find((v) => v.shelf);
+    return `<article id="${anchor.get(venue)}"><h3>${esc(venue)}</h3>` +
       (shelf ? `<p><b>Полка по уточнению ${esc(name === "Глеб" ? "Глеба" : name)}.</b> ${esc(shelf.shelf)}</p>` : "") +
-      list.map((v) => `<p><small>${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}</small><br>${esc(v.text)}</p>`).join("") +
+      list.map((v) => `<p id="${esc(v.id)}" data-m="${v.date.slice(0, 7)}"><small>${fresh.has(v.id) ? "<mark>новое</mark> " : ""}` +
+        `${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}${v.guest ? " · контакт с гостями" : ""}</small><br>${esc(v.text)}</p>`).join("") +
       `</article>`;
   }).join("");
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:4vw;background:#faf8f3;color:#243833;font:17px/1.6 system-ui}h1,h2,h3{line-height:1.15}h1{font: bold clamp(38px,6vw,67px)/1.05 Georgia;margin:.35em 0}h2{border-top:2px solid #276554;padding-top:22px;margin-top:45px}h3{margin-bottom:5px}p{margin:.5em 0 1em}small{color:#536a62}nav a{display:inline-block;margin:5px 16px 5px 0;color:#186247}article{padding:10px 0;border-bottom:1px solid #d5dad3}aside{background:#e2eee6;padding:20px;border-radius:6px}li{margin:10px 0}table{border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #d5dad3}</style></head><body>` +
+  const toc = `<ul class="toc">` + entries.map(([venue, list]) =>
+    `<li><a href="#${anchor.get(venue)}">${esc(venue)}</a> <small>${list.length} ${plural(list.length)} · ${esc(ruDate(list[0].date))}</small></li>`).join("") + `</ul>`;
+  const news = all.filter((v) => fresh.has(v.id)).sort((a, b) => (a.date + a.id > b.date + b.id ? -1 : 1));
+  const newsBlock = !news.length ? "" : `<h2 id="news">Что нового в этом отчёте</h2><ul>` +
+    news.map((v) => `<li><a href="#${esc(v.id)}">${esc(v.venue)}</a> <small>${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}</small></li>`).join("") + `</ul>`;
+  // поиск работает, если файл открыт там, где выполняются скрипты; без них отчёт читается как обычно
+  const finder = `<div id="find" hidden><input id="q" type="search" placeholder="Поиск: заведение, имя, вкус, бренд" autocomplete="off"> ` +
+    `<select id="mon"><option value="">Все месяцы</option>${months.map((m) => `<option value="${m}">${esc(ruMonth(m))}</option>`).join("")}</select> <small id="cnt"></small></div>`;
+  const script = `<script>(function(){var q=document.getElementById("q"),m=document.getElementById("mon"),c=document.getElementById("cnt");` +
+    `if(!q)return;document.getElementById("find").hidden=false;var arts=[].slice.call(document.querySelectorAll("#list article"));` +
+    `function norm(t){return t.toLowerCase().replace(/ё/g,"е")}` +
+    `function run(){var t=norm(q.value.trim()),mm=m.value,n=0;arts.forEach(function(a){var h=norm(a.querySelector("h3").textContent),any=false;` +
+    `[].slice.call(a.querySelectorAll("p[data-m]")).forEach(function(p){var ok=(!mm||p.getAttribute("data-m")===mm)&&(!t||h.indexOf(t)>=0||norm(p.textContent).indexOf(t)>=0);` +
+    `p.style.display=ok?"":"none";if(ok){any=true;n++}});a.style.display=any?"":"none"});c.textContent=(t||mm)?"Найдено проходок: "+n:""}` +
+    `q.oninput=run;m.onchange=run})();</script>`;
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:4vw;background:#faf8f3;color:#243833;font:17px/1.6 system-ui}h1,h2,h3{line-height:1.15}h1{font: bold clamp(38px,6vw,67px)/1.05 Georgia;margin:.35em 0}h2{border-top:2px solid #276554;padding-top:22px;margin-top:45px}h3{margin-bottom:5px}p{margin:.5em 0 1em}small{color:#536a62}a{color:#186247}nav a{display:inline-block;margin:5px 16px 5px 0}article{padding:10px 0;border-bottom:1px solid #d5dad3}aside{background:#e2eee6;padding:20px;border-radius:6px}li{margin:10px 0}table{border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #d5dad3}.toc{columns:260px;padding-left:20px}.toc li{margin:4px 0;break-inside:avoid}mark{background:#f3e3a3;padding:0 5px;border-radius:3px}#find{position:sticky;top:0;background:#faf8f3;padding:10px 0;border-bottom:1px solid #d5dad3}#find input,#find select{font:inherit;padding:8px 10px;border:1px solid #b9c4bd;border-radius:6px;background:#fff;max-width:100%}#find input{width:340px}article{scroll-margin-top:70px}article p{scroll-margin-top:70px}</style></head><body>` +
     `<header><small>Вектор Сигма · Армения · ${esc(ruDateLong(now.day))}</small><h1>${esc(env.REPORT_TITLE || r.title)}</h1><p>${esc(r.subtitle)}</p></header>` +
-    `<nav><a href="#summary">Краткие выводы</a><a href="#tasks">Задачи</a><a href="#venues">По заведениям</a></nav>` +
+    `<nav><a href="#summary">Краткие выводы</a>${news.length ? `<a href="#news">Что нового (${news.length})</a>` : ""}<a href="#tasks">Задачи</a>` +
+    `${buys.length ? `<a href="#orders">Закупки</a>` : ""}<a href="#venues">Заведения (${entries.length})</a></nav>` +
     `<h2 id="summary">Executive summary</h2><aside>${esc(r.lead)}</aside>` +
-    (r.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("") +
+    (r.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("") + newsBlock +
     `<h2 id="tasks">Что поручить ${esc(dat)}</h2><ol>` +
     (r.tasks || []).map((t) => `<li><b>${esc(t.title)}</b> ${esc(t.text)}</li>`).join("") + `</ol>` +
-    orders + `<h2 id="venues">По заведениям</h2>${venues}` +
-    `<p><small>Источники: голосовые и текстовые отчёты амбассадора в боте${all.some((v) => !v.created_day) ? ", проходки до AM26-020 — из отчёта от 7 декабря 2026" : ""}. Обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану.</small></p></body></html>`;
+    orders + `<h2 id="venues">По заведениям</h2><p><small>Заведения идут от последнего визита к давним. Всего: ${countLabel(all)}.</small></p>${toc}${finder}` +
+    `<div id="list">${venues}</div><p><a href="#summary">Наверх</a></p>` +
+    `<p><small>Источники: голосовые и текстовые отчёты амбассадора в боте${all.some((v) => !v.created_day) ? ", проходки до AM26-020 — из отчёта от 7 декабря 2026" : ""}. Обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану.</small></p>${script}</body></html>`;
 }
 
 // ---------- OpenAI ----------
