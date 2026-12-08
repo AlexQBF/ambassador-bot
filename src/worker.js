@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED, SEED_DAYS } from "./seed.js";
 
-const CODE_VERSION = "2.9 · 13";
+const CODE_VERSION = "2.10 · 14";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -177,7 +177,8 @@ const ADMIN_PROMPT = `
   Если сказал «для обоих брендов» или не назвал бренд, верни строку на каждый бренд отчётов.
 - Закупки с визитов. Если он присылает данные о заказах заведений (обычно расчёт из бота МоегоСклада),
   верни по строке на каждую пару «заказ + бренд» в purchases: action "set", venue (как в списке известных
-  заведений, если оно там есть), order_date (ГГГГ-ММ-ДД), brand, order_kg (сколько бренда в заказе, кг),
+  заведений, если оно там есть), order_date (ГГГГ-ММ-ДД), order_no (номер заказа или сделки, если назван,
+  иначе пустая строка), brand, order_kg (сколько бренда в заказе, кг),
   base_kg (среднемесячная база заказов по бренду, кг), order_amd и base_amd (то же в драмах, если есть).
   Граммы переводи в килограммы. Чего нет, ставь null. Прирост не считай: его посчитает бот.
   Чтобы убрать строку, верни её с action "delete" (нужны venue, order_date, brand).
@@ -212,10 +213,10 @@ const INTAKE_SCHEMA = {
       type: "array",
       items: {
         type: "object", additionalProperties: false,
-        required: ["action", "venue", "order_date", "brand", "order_kg", "base_kg", "order_amd", "base_amd"],
+        required: ["action", "venue", "order_date", "order_no", "brand", "order_kg", "base_kg", "order_amd", "base_amd"],
         properties: {
           action: { type: "string", enum: ["set", "delete"] },
-          venue: { type: "string" }, order_date: { type: "string" }, brand: { type: "string" },
+          venue: { type: "string" }, order_date: { type: "string" }, order_no: { type: "string" }, brand: { type: "string" },
           order_kg: { type: ["number", "null"] }, base_kg: { type: ["number", "null"] },
           order_amd: { type: ["number", "null"] }, base_amd: { type: ["number", "null"] },
         },
@@ -633,6 +634,7 @@ async function applyDraft(env, uid, draft, admin, state, now) {
       if (b.action === "delete") { if (i >= 0) { buys.splice(i, 1); buysChanged = true; res.lines.push("Закупка удалена: " + name); } continue; }
       const row = i >= 0 ? buys[i] : { venue, order_date: b.order_date, brand };
       for (const f of ["order_kg", "base_kg", "order_amd", "base_amd"]) if (typeof b[f] === "number") row[f] = b[f];
+      if ((b.order_no || "").trim()) row.order_no = b.order_no.trim();
       if (i < 0) buys.push(row);
       buysChanged = true;
       res.lines.push("Закупка записана: " + name);
@@ -783,6 +785,10 @@ async function buildAndSendReport(env, uid, now, chats) {
   const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
   const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]")
     .sort((a, b) => (a.order_date + a.venue + a.brand < b.order_date + b.venue + b.brand ? -1 : 1));
+  // заказ из исходного отчёта загружался без номера: проставляем один раз
+  let fixed = false;
+  for (const b of buys) if (!b.order_no && b.venue === "Art Lounge Bar" && b.order_date === "2026-11-30") { b.order_no = "69671443"; fixed = true; }
+  if (fixed) await kvPut(env, "buys:" + uid, JSON.stringify(buys));
   const html = renderReport(env, days, all, now, buys, fresh);
   await kvPut(env, "report:" + uid, JSON.stringify({ at: now.day + " " + now.time }));
 
@@ -1095,29 +1101,36 @@ function renderReport(env, days, all, now, buys, fresh) {
   const gain = (b) => (typeof b.order_kg === "number" && typeof b.base_kg === "number" ? Math.max(0, b.order_kg - b.base_kg) : null);
   const plural = (n) => (n % 10 === 1 && n % 100 !== 11 ? "проходка" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "проходки" : "проходок");
 
-  // саммари: последний рабочий день открыт, прошлые дни сворачиваются
+  // саммари по рабочим дням: последний открыт, прошлые свёрнуты; выбор периода внизу переключает день
   const keys = Object.keys(days).sort().reverse();
+  const dayName = (k) => days[k].label || ruDateLong(k);
+  const dayFrom = (k) => keys[keys.indexOf(k) + 1] || ""; // день охватывает проходки после предыдущего дня с саммари
+  const dayCount = (k) => all.filter((v) => v.date <= k && v.date > dayFrom(k)).length;
   const dayHtml = (k) => {
     const d = days[k];
     return `<aside>${esc(d.lead)}</aside>` + (d.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("") +
       `<h3>Что поручить ${esc(dat)}</h3><ol>` + (d.tasks || []).map((t) => `<li><b>${esc(t.title)}</b> ${esc(t.text)}</li>`).join("") + `</ol>`;
   };
-  const dayName = (k) => days[k].label || ruDateLong(k);
   const cur = keys[0];
-  const summary = !cur ? "" : `<h2 id="summary">Итог дня: ${esc(dayName(cur))}</h2>${dayHtml(cur)}` +
+  const summary = !cur ? "" : `<div id="days"><section class="day" data-day="${cur}"><h2 id="summary">Итог дня: ${esc(dayName(cur))}</h2>${dayHtml(cur)}</section>` +
     (keys.length > 1 ? `<h2 id="past">Прошлые дни</h2>` + keys.slice(1).map((k) =>
-      `<details><summary>${esc(dayName(k))}${days[k].subtitle ? " — " + esc(days[k].subtitle) : ""}</summary>${dayHtml(k)}</details>`).join("") : "");
+      `<details class="day" data-day="${k}"><summary>${esc(dayName(k))}${days[k].subtitle ? " — " + esc(days[k].subtitle) : ""}</summary>${dayHtml(k)}</details>`).join("") : "") + `</div>`;
 
-  // закупки: по месяцам, прирост копится в течение месяца
+  // закупки: по месяцам, прирост копится в течение месяца; фильтры по сделке и заведению
   const bm = [...new Set(buys.map((b) => b.order_date.slice(0, 7)))].sort().reverse();
-  const orders = !buys.length ? "" : `<h2 id="orders">Закупки с визитов</h2>` + bm.map((m) => {
-    let run = 0;
-    const rows = buys.filter((b) => b.order_date.slice(0, 7) === m);
-    const body = rows.map((b) => { run += gain(b) || 0; return `<tr><td>${esc(ruDate(b.order_date))}</td><td>${esc(b.venue)}</td><td>${esc(b.brand)}</td>` +
-      `<td>${fmt(b.order_kg)}</td><td>${fmt(b.base_kg)}</td><td>${fmt(gain(b))}</td><td>${fmt(run)}</td></tr>`; }).join("");
-    return `<p><b>${esc(ruMonth(m))}: накопленный прирост ${fmt(run)} кг</b></p><div style="overflow:auto"><table><tr><th>Дата заказа</th><th>Точка</th><th>Бренд</th>` +
-      `<th>Заказ, кг</th><th>База, кг</th><th>В зачёт, кг</th><th>Накопленно, кг</th></tr>${body}</table></div>`;
-  }).join("");
+  const deals = [...new Set(buys.map((b) => b.order_no).filter(Boolean))];
+  const buyVenues = [...new Set(buys.map((b) => b.venue))].sort((a, b) => a.localeCompare(b, "ru"));
+  const orders = !buys.length ? "" : `<h2 id="orders">Закупки с визитов</h2>` +
+    `<div id="bfind" hidden><select id="bv"><option value="">Все заведения</option>${buyVenues.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select> ` +
+    `<select id="bo"><option value="">Все сделки</option>${deals.map((n) => `<option value="${esc(n)}">№ ${esc(n)}</option>`).join("")}</select></div>` +
+    bm.map((m) => {
+      let run = 0;
+      const body = buys.filter((b) => b.order_date.slice(0, 7) === m).map((b) => { run += gain(b) || 0;
+        return `<tr data-v="${esc(b.venue)}" data-o="${esc(b.order_no || "")}" data-g="${gain(b) || 0}"><td>${esc(ruDate(b.order_date))}</td><td>${b.order_no ? "№ " + esc(b.order_no) : "—"}</td>` +
+          `<td>${esc(b.venue)}</td><td>${esc(b.brand)}</td><td>${fmt(b.order_kg)}</td><td>${fmt(b.base_kg)}</td><td>${fmt(gain(b))}</td><td class="run">${fmt(run)}</td></tr>`; }).join("");
+      return `<div class="bm"><p><b>${esc(ruMonth(m))}: накопленный прирост <span class="tot">${fmt(run)}</span> кг</b></p><div style="overflow:auto"><table><tr><th>Дата заказа</th><th>Сделка</th>` +
+        `<th>Точка</th><th>Бренд</th><th>Заказ, кг</th><th>База, кг</th><th>В зачёт, кг</th><th>Накопленно, кг</th></tr>${body}</table></div></div>`;
+    }).join("");
 
   // лента визитов: от последних к ранним
   const feedList = [...all].sort((a, b) => (a.date + a.id > b.date + b.id ? -1 : 1));
@@ -1134,25 +1147,38 @@ function renderReport(env, days, all, now, buys, fresh) {
       `${v.guest ? " · контакт с гостями" : ""}</small></p><p>${esc(v.text)}</p>` +
       (v.shelf ? `<p><small><b>Полка:</b> ${esc(v.shelf)}</small></p>` : "") + `</article>`;
   }).join("");
-  // поиск и фильтры работают там, где выполняются скрипты; без них лента читается как обычно
+  // поиск и фильтры работают там, где выполняются скрипты; без них отчёт читается как обычно
   const finder = `<div id="find" hidden><input id="q" type="search" placeholder="Поиск: заведение, имя, вкус, бренд" autocomplete="off"> ` +
     `<select id="ven"><option value="">Все заведения</option>${venueNames.map((n) => `<option value="${esc(n)}">${esc(n)} (${venueCount.get(n)})</option>`).join("")}</select> ` +
-    `<select id="mon"><option value="">Все месяцы</option>${months.map((m) => `<option value="${m}">${esc(ruMonth(m))}</option>`).join("")}</select> <small id="cnt"></small></div>`;
-  const script = `<script>(function(){var q=document.getElementById("q"),m=document.getElementById("mon"),w=document.getElementById("ven"),c=document.getElementById("cnt");` +
-    `if(!q)return;document.getElementById("find").hidden=false;var arts=[].slice.call(document.querySelectorAll("#feed article")),hs=[].slice.call(document.querySelectorAll("#feed h3.d"));` +
+    `<select id="per"><option value="">Всё время</option><optgroup label="Дни: саммари сверху сменится">` +
+    keys.map((k) => `<option value="d:${k}:${dayFrom(k)}">${esc(dayName(k))} (${dayCount(k)})</option>`).join("") + `</optgroup><optgroup label="Месяцы">` +
+    months.map((m) => `<option value="m:${m}">${esc(ruMonth(m))}</option>`).join("") + `</optgroup></select> <small id="cnt"></small></div>`;
+  const script = `<script>(function(){var q=document.getElementById("q"),p=document.getElementById("per"),w=document.getElementById("ven"),c=document.getElementById("cnt");if(!q)return;` +
+    `document.getElementById("find").hidden=false;var arts=[].slice.call(document.querySelectorAll("#feed article")),hs=[].slice.call(document.querySelectorAll("#feed h3.d")),` +
+    `ds=[].slice.call(document.querySelectorAll("#days .day")),past=document.getElementById("past");` +
     `function norm(t){return t.toLowerCase().replace(/ё/g,"е")}` +
-    `function run(){var t=norm(q.value.trim()),mm=m.value,vv=w.value,n=0,seen={};arts.forEach(function(a){var d=a.getAttribute("data-d");` +
-    `var ok=(!mm||d.slice(0,7)===mm)&&(!vv||a.getAttribute("data-v")===vv)&&(!t||norm(a.textContent).indexOf(t)>=0);a.style.display=ok?"":"none";if(ok){n++;seen[d]=1}});` +
-    `hs.forEach(function(h){h.style.display=seen[h.getAttribute("data-d")]?"":"none"});c.textContent=(t||mm||vv)?"Найдено проходок: "+n:""}` +
-    `q.oninput=run;m.onchange=run;w.onchange=run})();</script>`;
+    `function showDay(k){ds.forEach(function(e,i){if(!k){e.style.display="";if(e.tagName==="DETAILS")e.open=false}else{var on=e.getAttribute("data-day")===k;e.style.display=on?"":"none";if(on&&e.tagName==="DETAILS")e.open=true}});` +
+    `if(past)past.style.display=k?"none":""}` +
+    `function run(){var t=norm(q.value.trim()),pv=p.value.split(":"),vv=w.value,n=0,seen={};arts.forEach(function(a){var d=a.getAttribute("data-d");` +
+    `var okp=!pv[0]||(pv[0]==="m"?d.slice(0,7)===pv[1]:(d<=pv[1]&&d>(pv[2]||"")));` +
+    `var ok=okp&&(!vv||a.getAttribute("data-v")===vv)&&(!t||norm(a.textContent).indexOf(t)>=0);a.style.display=ok?"":"none";if(ok){n++;seen[d]=1}});` +
+    `hs.forEach(function(h){h.style.display=seen[h.getAttribute("data-d")]?"":"none"});c.textContent=(t||pv[0]||vv)?"Найдено проходок: "+n:"";showDay(pv[0]==="d"?pv[1]:"")}` +
+    `q.oninput=run;p.onchange=run;w.onchange=run;` +
+    `var bv=document.getElementById("bv"),bo=document.getElementById("bo");if(bv){document.getElementById("bfind").hidden=false;` +
+    `var f=function(x){return String(Math.round(x*1000)/1000).replace(".",",")};` +
+    `var brun=function(){[].slice.call(document.querySelectorAll(".bm")).forEach(function(b){var r=0,any=false;[].slice.call(b.querySelectorAll("tr[data-v]")).forEach(function(tr){` +
+    `var ok=(!bv.value||tr.getAttribute("data-v")===bv.value)&&(!bo.value||tr.getAttribute("data-o")===bo.value);tr.style.display=ok?"":"none";` +
+    `if(ok){any=true;r+=parseFloat(tr.getAttribute("data-g"))||0;tr.querySelector(".run").textContent=f(r)}});b.querySelector(".tot").textContent=f(r);b.style.display=any?"":"none"})};` +
+    `bv.onchange=brun;bo.onchange=brun}})();</script>`;
 
-  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:4vw;background:#faf8f3;color:#243833;font:17px/1.6 system-ui}h1,h2,h3{line-height:1.15}h1{font: bold clamp(38px,6vw,67px)/1.05 Georgia;margin:.35em 0}h2{border-top:2px solid #276554;padding-top:22px;margin-top:45px}h3{margin-bottom:5px}p{margin:.5em 0 1em}small{color:#536a62}a{color:#186247}nav a{display:inline-block;margin:5px 16px 5px 0}article{padding:10px 0;border-bottom:1px solid #d5dad3;scroll-margin-top:80px}aside{background:#e2eee6;padding:20px;border-radius:6px}li{margin:10px 0}table{border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #d5dad3}details{border-bottom:1px solid #d5dad3;padding:12px 0}summary{cursor:pointer;font-weight:600}details aside{margin-top:14px}mark{background:#f3e3a3;padding:0 5px;border-radius:3px;font-weight:400}h3.d{margin-top:34px;color:#276554}#find{position:sticky;top:0;background:#faf8f3;padding:10px 0;border-bottom:1px solid #d5dad3}#find input,#find select{font:inherit;padding:8px 10px;border:1px solid #b9c4bd;border-radius:6px;background:#fff;max-width:100%;margin:3px 0}#find input{width:300px}</style></head><body>` +
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:4vw;background:#faf8f3;color:#243833;font:17px/1.6 system-ui}h1,h2,h3{line-height:1.15}h1{font: bold clamp(38px,6vw,67px)/1.05 Georgia;margin:.35em 0}h2{border-top:2px solid #276554;padding-top:22px;margin-top:45px}h3{margin-bottom:5px}p{margin:.5em 0 1em}small{color:#536a62}a{color:#186247}nav a{display:inline-block;margin:5px 16px 5px 0}article{padding:10px 0;border-bottom:1px solid #d5dad3;scroll-margin-top:80px}aside{background:#e2eee6;padding:20px;border-radius:6px}li{margin:10px 0}table{border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #d5dad3}details{border-bottom:1px solid #d5dad3;padding:12px 0}summary{cursor:pointer;font-weight:600}details aside{margin-top:14px}mark{background:#f3e3a3;padding:0 5px;border-radius:3px;font-weight:400}h3.d{margin-top:34px;color:#276554}#find{position:sticky;top:0;background:#faf8f3;padding:10px 0;border-bottom:1px solid #d5dad3;z-index:2}#find input,#find select,#bfind select{font:inherit;padding:8px 10px;border:1px solid #b9c4bd;border-radius:6px;background:#fff;max-width:100%;margin:3px 0}#find input{width:300px}#bfind{margin:10px 0}td,th{white-space:nowrap}section.day h2{margin-top:30px}</style></head><body>` +
     `<header><small>Вектор Сигма · Армения · ${esc(ruDateLong(now.day))}</small><h1>${esc(env.REPORT_TITLE || "Проходки амбассадора")}</h1>` +
     `<p>${esc(cur ? days[cur].subtitle || "" : "")}</p></header>` +
     `<nav><a href="#summary">Итог дня</a>${keys.length > 1 ? `<a href="#past">Прошлые дни (${keys.length - 1})</a>` : ""}` +
     `${buys.length ? `<a href="#orders">Закупки</a>` : ""}<a href="#visits">Лента визитов (${all.length})</a></nav>` +
     summary + orders +
     `<h2 id="visits">Лента визитов</h2><p><small>От последних к ранним. Всего: ${countLabel(all)}, заведений ${venueCount.size}.</small></p>${finder}` +
+    `<p><small>Выбор дня в поле «Всё время» показывает сверху саммари и задачи этого дня. По заведению и по поиску саммари не пересчитывается: его пишет ИИ при сборке отчёта.</small></p>` +
     `<div id="feed">${feed}</div><p><a href="#summary">Наверх</a></p>` +
     `<p><small>Источники: голосовые и текстовые отчёты амбассадора в боте${all.some((v) => !v.created_day) ? ", проходки до AM26-020 — из отчёта от 7 декабря 2026" : ""}. Обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану.</small></p>${script}</body></html>`;
 }
@@ -1309,8 +1335,8 @@ async function seed(env, uid) {
   // закупка с визитов из того же отчёта: заказ Art Lounge № 69671443 от 30.11.2026
   if (!(await kvGet(env, "buys:" + uid))) {
     await kvPut(env, "buys:" + uid, JSON.stringify([
-      { venue: "Art Lounge Bar", order_date: "2026-11-30", brand: "DEUS", order_kg: 1.25, base_kg: 1.033, order_amd: 32500, base_amd: 27066.67 },
-      { venue: "Art Lounge Bar", order_date: "2026-11-30", brand: "Satyr", order_kg: 0.8, base_kg: 0.4, order_amd: 42000, base_amd: 21100 },
+      { venue: "Art Lounge Bar", order_date: "2026-11-30", order_no: "69671443", brand: "DEUS", order_kg: 1.25, base_kg: 1.033, order_amd: 32500, base_amd: 27066.67 },
+      { venue: "Art Lounge Bar", order_date: "2026-11-30", order_no: "69671443", brand: "Satyr", order_kg: 0.8, base_kg: 0.4, order_amd: 42000, base_amd: 21100 },
     ]));
   }
   if (!(await kvGet(env, "closed:" + uid))) await kvPut(env, "closed:" + uid, JSON.stringify(SEED_CLOSED));
