@@ -5,7 +5,7 @@
 
 import { SEED_VISITS } from "./seed.js";
 
-const CODE_VERSION = "2.4 · 7";
+const CODE_VERSION = "2.5 · 8";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -348,7 +348,7 @@ async function handleUpdate(update, env) {
     if (target !== uid) return void await send(env, chatId, "Вы работаете с данными амбассадора, их командой стереть нельзя. Удалить проходки можно словами: «удали все проходки за 8 декабря».");
     await env.DB.batch([
       env.DB.prepare("DELETE FROM visits WHERE uid = ?").bind(uid),
-      env.DB.prepare("DELETE FROM kv WHERE k IN (?, ?, ?, ?, ?)").bind("state:" + uid, "seq:" + uid, "report:" + uid, "kpi:" + uid, "buys:" + uid),
+      env.DB.prepare("DELETE FROM kv WHERE k IN (?, ?, ?, ?, ?, ?)").bind("state:" + uid, "seq:" + uid, "report:" + uid, "kpi:" + uid, "buys:" + uid, "files:" + uid),
     ]);
     return void await send(env, chatId, "Ваши проходки, KPI, закупки и отчёт удалены. Данные других людей не тронуты.");
   }
@@ -542,6 +542,15 @@ async function tick(env, uid, state, now) {
     await putState(env, uid, state);
     const chats = [...new Set([uid, ...ids(env.REPORT_IDS), ...(state.reportBy ? [state.reportBy] : [])])];
     try {
+      const saved = state.stale ? null : JSON.parse((await kvGet(env, "files:" + uid)) || "null");
+      if (saved && saved.items && saved.items.length && (await loadVisits(env, uid)).length) {
+        // с прошлого отчёта ничего не менялось: ИИ не зовём, присылаем тот же отчёт
+        for (const [i, f] of saved.items.entries()) {
+          await sendFile(env, chats, fromBase64(f.b64), f.type, f.name,
+            i === 0 ? `Обновлений нет. Актуальный отчёт от ${saved.at} по Еревану.` : f.caption);
+        }
+        return;
+      }
       await buildAndSendReport(env, uid, now, chats);
     } catch (err) {
       console.error("report error", err && err.stack ? err.stack : err);
@@ -574,7 +583,8 @@ async function tick(env, uid, state, now) {
 async function buildAndSendReport(env, uid, now, chats) {
   const all = await loadVisits(env, uid);
   if (!all.length) {
-    for (const chat of chats) await send(env, chat, "Проходок в базе нет (не записаны или все удалены), поэтому отчёты не собраны.");
+    for (const chat of chats) await send(env, chat, "Проходок в базе нет: они не записаны или все удалены. Актуального отчёта нет, собирать его не из чего. Как только появится новая проходка, отчёт соберётся как обычно.");
+    await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("files:" + uid).run();
     const st = await getState(env, uid);
     st.stale = false;
     await putState(env, uid, st);
@@ -604,8 +614,9 @@ async function buildAndSendReport(env, uid, now, chats) {
   await kvPut(env, "report:" + uid, JSON.stringify({ at: now.day + " " + now.time, title: out.title }));
 
   const name = (env.REPORT_FILE_PREFIX || "Gleb_Armenia") + "_" + now.day.slice(8) + "-" + now.day.slice(5, 7) + ".html";
-  await sendFile(env, chats, new Blob([html], { type: "text/html" }), name,
-    `Внутренний отчёт обновлён: ${countLabel(all)}, заведений ${new Set(all.map((v) => v.venue)).size}.`);
+  const keep = [];
+  await sendFile(env, chats, new TextEncoder().encode(html), "text/html", name,
+    `Внутренний отчёт обновлён: ${countLabel(all)}, заведений ${new Set(all.map((v) => v.venue)).size}.`, keep);
 
   const state = await getState(env, uid);
   state.stale = false;
@@ -613,14 +624,17 @@ async function buildAndSendReport(env, uid, now, chats) {
 
   // таблицы для брендов: отдельно, чтобы их сбой не мешал внутреннему отчёту
   try {
-    await sendBrandReports(env, all, now, chats, kpi, buys);
+    await sendBrandReports(env, all, now, chats, kpi, buys, keep);
   } catch (err) {
     console.error("brand report error", err && err.stack ? err.stack : err);
     for (const chat of chats) await send(env, chat, "Таблицы для брендов собрать не получилось: " + shortError(err) + "\nВнутренний отчёт отправлен. Повторить: /report");
   }
+  await kvPut(env, "files:" + uid, JSON.stringify({ at: ruDate(now.day) + " " + now.time, items: keep }));
 }
 
-async function sendFile(env, chats, blob, name, caption) {
+async function sendFile(env, chats, bytes, type, name, caption, keep) {
+  const blob = new Blob([bytes], { type });
+  if (keep) keep.push({ name, type, caption, b64: toBase64(bytes) });
   for (const chat of chats) {
     const form = new FormData();
     form.append("chat_id", chat);
@@ -684,7 +698,7 @@ function brandsPrompt(brands) {
 к другим брендам из списка. Деловой русский язык, без разметки.`;
 }
 
-async function sendBrandReports(env, all, now, chats, kpi, buys) {
+async function sendBrandReports(env, all, now, chats, kpi, buys, keep) {
   const brands = reportBrands(env);
   if (!brands.length) return;
   const month = all.map((v) => v.date.slice(0, 7)).sort().pop(); // месяц самой свежей проходки
@@ -758,9 +772,8 @@ async function sendBrandReports(env, all, now, chats, kpi, buys) {
         ...mine.map((b) => ({ cells: [txt(b.venue), txt(ruDate(b.order_date)), num(b.base_kg), num(gain(b))] })));
     }
     const bytes = buildXlsx(`${from}-${to}`, sheet, [39.7, 27.7, 24.7, 28.7, 44.7, 55.7, 33.7, 19.7]);
-    await sendFile(env, chats,
-      new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
-      `${brand}_Армения_${month}.xlsx`, (`Отчёт для ${brand} за ${from}–${to}.` + (k ? "" : " План KPI на месяц не задан, блока KPI нет.") + (mine.length ? "" : " Закупок с визитов за месяц не внесено.")));
+    await sendFile(env, chats, bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      `${brand}_Армения_${month}.xlsx`, (`Отчёт для ${brand} за ${from}–${to}.` + (k ? "" : " План KPI на месяц не задан, блока KPI нет.") + (mine.length ? "" : " Закупок с визитов за месяц не внесено.")), keep);
   }
 }
 
@@ -913,6 +926,13 @@ async function transcribe(env, fileId, names) {
   if (hint) input.initial_prompt = hint;
   const out = await env.AI.run(WHISPER_MODEL, input);
   return String((out && out.text) || "").trim();
+}
+
+function fromBase64(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 function toBase64(bytes) {
