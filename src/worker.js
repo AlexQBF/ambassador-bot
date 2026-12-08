@@ -3,9 +3,9 @@
 // для владельцев и таблицы xlsx для брендов
 // Telegram -> воркер Cloudflare -> Whisper (Workers AI) -> OpenAI; данные в D1
 
-import { SEED_VISITS } from "./seed.js";
+import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "2.5 · 9";
+const CODE_VERSION = "2.6 · 10";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -111,7 +111,8 @@ close_day ставь true, только если он прямо сказал, �
 reply: короткий ответ ему на «ты», одна-три строки: что ты записал (заведение, суть), чтобы он мог
 проверить, что понят верно. Без вопросов из списка (их бот добавит сам), без разметки.
 Если сообщение не про проходки (вопрос, приветствие, проверка), ответь по делу и visits оставь пустым.
-kpi и purchases заполняет только администратор; для амбассадора они всегда пустые.`;
+kpi и purchases заполняет только администратор; для амбассадора они всегда пустые,
+а close_month и reopen_month — пустые строки.`;
 }
 
 function reportPrompt(env) {
@@ -158,14 +159,18 @@ const ADMIN_PROMPT = `
   base_kg (среднемесячная база заказов по бренду, кг), order_amd и base_amd (то же в драмах, если есть).
   Граммы переводи в килограммы. Чего нет, ставь null. Прирост не считай: его посчитает бот.
   Чтобы убрать строку, верни её с action "delete" (нужны venue, order_date, brand).
+- Закрытие месяца. Если он просит закрыть месяц («закрой декабрь», «подведи итоги ноября»), верни
+  close_month в виде ГГГГ-ММ. Если просит снова открыть закрытый месяц («открой ноябрь»), верни
+  reopen_month. В остальных случаях оба поля — пустые строки.
 - В reply коротко перечисли, что записано или изменено, чтобы он мог проверить.`;
 
 const INTAKE_SCHEMA = {
   type: "object", additionalProperties: false,
-  required: ["reply", "close_day", "visits", "kpi", "purchases"],
+  required: ["reply", "close_day", "close_month", "reopen_month", "visits", "kpi", "purchases"],
   properties: {
     reply: { type: "string" },
     close_day: { type: "boolean" },
+    close_month: { type: "string" }, reopen_month: { type: "string" },
     kpi: {
       type: "array",
       items: {
@@ -325,7 +330,8 @@ async function handleUpdate(update, env) {
       "Что можно написать или наговорить:\n" +
       "— правку любой проходки, в том числе старой: «в Cali 3 декабря говорил не с Мосо, а с Нареком», «удали проходку в Ghost от 22 ноября»;\n" +
       "— план и факт KPI: «DEUS, декабрь: план прироста 8,8 кг, 30 проходок, 4 недельных отчёта, доля 30000 ₽», «сдано недельных отчётов 2»;\n" +
-      "— закупки с визитов: вставьте расчёт из бота МоегоСклада (заведение, дата заказа, бренд, сколько кг в заказе, среднемесячная база, суммы).\n\n" +
+      "— закупки с визитов: вставьте расчёт из бота МоегоСклада (заведение, дата заказа, бренд, сколько кг в заказе, среднемесячная база, суммы);\n" +
+      "— закрытие месяца: «закрой декабрь» — посчитаю KPI и выплату, напишу черновик комментария и зафиксирую лист; «открой декабрь» — вернуть в работу.\n\n" +
       "/report — пересобрать и разослать отчёты");
   }
   if (text === "/start" || text === "/help") {
@@ -348,7 +354,7 @@ async function handleUpdate(update, env) {
     if (target !== uid) return void await send(env, chatId, "Вы работаете с данными амбассадора, их командой стереть нельзя. Удалить проходки можно словами: «удали все проходки за 8 декабря».");
     await env.DB.batch([
       env.DB.prepare("DELETE FROM visits WHERE uid = ?").bind(uid),
-      env.DB.prepare("DELETE FROM kv WHERE k IN (?, ?, ?, ?, ?, ?)").bind("state:" + uid, "seq:" + uid, "report:" + uid, "kpi:" + uid, "buys:" + uid, "files:" + uid),
+      env.DB.prepare("DELETE FROM kv WHERE k IN (?, ?, ?, ?, ?, ?, ?, ?)").bind("state:" + uid, "seq:" + uid, "report:" + uid, "kpi:" + uid, "buys:" + uid, "files:" + uid, "closed:" + uid, "hist:" + uid),
     ]);
     return void await send(env, chatId, "Ваши проходки, KPI, закупки и отчёт удалены. Данные других людей не тронуты.");
   }
@@ -502,6 +508,27 @@ async function intake(env, uid, message, admin, foreign, sender) {
     if (kpiChanged) await kvPut(env, "kpi:" + uid, JSON.stringify(kpi));
     if (buysChanged) await kvPut(env, "buys:" + uid, JSON.stringify(buys));
     if (kpiChanged || buysChanged) changed = true;
+
+    const isMonth = (m) => /^\d{4}-\d{2}$/.test(m || "");
+    if (isMonth(out.close_month) || isMonth(out.reopen_month)) {
+      const closed = JSON.parse((await kvGet(env, "closed:" + uid)) || "{}");
+      if (isMonth(out.reopen_month) && closed[out.reopen_month]) {
+        delete closed[out.reopen_month];
+        await kvPut(env, "closed:" + uid, JSON.stringify(closed));
+        state.closing = (state.closing || []).filter((m) => m !== out.reopen_month);
+        answer += "\n\n" + (`Месяц ${ruMonth(out.reopen_month)} снова открыт: его лист будет собираться из проходок заново.`);
+        changed = true;
+      }
+      if (isMonth(out.close_month)) {
+        if (closed[out.close_month]) {
+          answer += "\n\n" + (`Месяц ${ruMonth(out.close_month)} уже закрыт, его лист не меняется. Чтобы пересчитать, сначала скажите «открой ${ruMonth(out.close_month)}».`);
+        } else {
+          state.closing = [...new Set([...(state.closing || []), out.close_month])];
+          answer += "\n\n" + (`Месяц ${ruMonth(out.close_month)} будет закрыт при сборке отчётов: посчитаю KPI и выплату, напишу черновик комментария и зафиксирую лист.`);
+          changed = true;
+        }
+      }
+    }
   }
 
   if (changed) state.stale = true;
@@ -624,7 +651,7 @@ async function buildAndSendReport(env, uid, now, chats) {
 
   // таблицы для брендов: отдельно, чтобы их сбой не мешал внутреннему отчёту
   try {
-    await sendBrandReports(env, all, now, chats, kpi, buys, keep);
+    await sendBrandReports(env, uid, all, now, chats, kpi, buys, keep);
   } catch (err) {
     console.error("brand report error", err && err.stack ? err.stack : err);
     for (const chat of chats) await send(env, chat, "Таблицы для брендов собрать не получилось: " + shortError(err) + "\nВнутренний отчёт отправлен. Повторить: /report");
@@ -658,9 +685,9 @@ const BRANDS_SCHEMA = {
       required: ["venue", "brands", "format", "jars", "flavors", "ours"],
       properties: { venue: { type: "string" }, brands: { type: "string" }, format: { type: "string" },
         jars: { type: "string" }, flavors: { type: "string" }, ours: { type: "string" } } } },
-    brands: { type: "array", items: { type: "object", additionalProperties: false, required: ["brand", "visits", "replace"],
+    brands: { type: "array", items: { type: "object", additionalProperties: false, required: ["brand", "visits", "replace", "payout_note"],
       properties: {
-        brand: { type: "string" },
+        brand: { type: "string" }, payout_note: { type: "string" },
         visits: { type: "array", items: { type: "object", additionalProperties: false, required: ["id", "showed", "result", "limit"],
           properties: { id: { type: "string" }, showed: { type: "string" }, result: { type: "string" }, limit: { type: "string" } } } },
         replace: { type: "array", items: { type: "object", additionalProperties: false,
@@ -693,117 +720,192 @@ function brandsPrompt(brands) {
   - replace: только если обсуждали замену чужой позиции на вкус этого бренда: venue, theirs (чужой бренд
     и вкус), their_price, ours (наш бренд и вкус), our_price, ready (готовы ли менять и что мешает).
     Цены только если названы. Если замену не обсуждали, пустой список.
+  - payout_note: заполняй, только если вход начинается со слов «ПЕРИОД ЗАКРЫВАЕТСЯ». Это комментарий к итогам
+    периода для бренда, 2–4 предложения: что сделано за период, какие показатели выполнены, какие нет и почему
+    (по цифрам из итогов KPI и по проходкам). Сумму выплаты не оценивай и не обещай. Иначе пустая строка.
 
 Правила: только факты из проходок, ничего не додумывай. В строках бренда не упоминай интерес заведения
 к другим брендам из списка. Деловой русский язык, без разметки.`;
 }
 
-async function sendBrandReports(env, all, now, chats, kpi, buys, keep) {
+async function sendBrandReports(env, uid, all, now, chats, kpi, buys, keep) {
   const brands = reportBrands(env);
   if (!brands.length) return;
-  const month = all.map((v) => v.date.slice(0, 7)).sort().pop(); // месяц самой свежей проходки
-  const list = all.filter((v) => v.date.slice(0, 7) === month).sort((a, b) => (a.date + a.id < b.date + b.id ? -1 : 1));
-  if (!list.length) return;
+  const closed = JSON.parse((await kvGet(env, "closed:" + uid)) || "{}");
+  const state = await getState(env, uid);
+  const closing = new Set((state.closing || []).filter((m) => !closed[m]));
+  const months = [...new Set([...all.map((v) => v.date.slice(0, 7)), ...Object.keys(closed), ...closing])].sort();
+  const sheets = Object.fromEntries(brands.map((b) => [b, []]));
+  const notes = Object.fromEntries(brands.map((b) => [b, ""]));
 
-  const input = "Проходки за период:\n\n" + list.map((v) =>
-    `[${v.id}] ${v.venue} · ${v.date_label || v.date} · ${v.contact || "—"}${v.guest ? " · контакт с гостями на смене" : ""}\n` +
-    (v.shelf ? "Полка: " + v.shelf + "\n" : "") + v.text).join("\n\n");
-  const out = await askModel(env, brandsPrompt(brands), input, "brands", BRANDS_SCHEMA, "medium");
+  for (const month of months) {
+    if (closed[month]) { // закрытый месяц: лист зафиксирован
+      for (const brand of brands) if (closed[month][brand]) sheets[brand].push(closed[month][brand]);
+      continue;
+    }
+    const list = all.filter((v) => v.date.slice(0, 7) === month).sort((a, b) => (a.date + a.id < b.date + b.id ? -1 : 1));
+    const isClosing = closing.has(month);
+    if (!list.length && !isClosing) continue;
+    const facts = Object.fromEntries(brands.map((b) => [b, kpiFacts(b, month, list, kpi, buys)]));
 
-  const y = Number(month.slice(0, 4)), m = Number(month.slice(5, 7));
-  const from = `01.${month.slice(5, 7)}.${y}`;
-  const to = m === 12 ? `01.01.${y + 1}` : `01.${String(m + 1).padStart(2, "0")}.${y}`;
-  const contacts = new Map((out.contacts || []).map((c) => [c.id, c]));
-  const head = (cells) => cells.map((c) => ({ v: c, s: 1 }));
-  const num = (v) => (typeof v === "number" ? { v, s: 0, t: "n" } : { v: "", s: 0 });
-  const txt = (v) => ({ v, s: 0 });
-  const band = (text, s) => ({ merge: true, cells: [{ v: text, s }] });
+    let out = { contacts: [], shelf: [], brands: [] };
+    if (list.length) {
+      const input = (isClosing ? "ПЕРИОД ЗАКРЫВАЕТСЯ. Итоги KPI по брендам:\n" +
+        brands.map((b) => `${b}: ${facts[b].text}`).join("\n") + "\n\n" : "") +
+        "Проходки за период:\n\n" + list.map((v) =>
+          `[${v.id}] ${v.venue} · ${v.date_label || v.date} · ${v.contact || "—"}${v.guest ? " · контакт с гостями на смене" : ""}\n` +
+          (v.shelf ? "Полка: " + v.shelf + "\n" : "") + v.text).join("\n\n");
+      out = await askModel(env, brandsPrompt(brands), input, "brands", BRANDS_SCHEMA, "medium");
+    }
+    for (const brand of brands) {
+      const sheet = monthSheet(brand, month, list, out, facts[brand], now, isClosing);
+      sheets[brand].push(sheet);
+      if (isClosing) (closed[month] = closed[month] || {})[brand] = sheet;
+      else if (month === months[months.length - 1] && !facts[brand].k) notes[brand] = ` План KPI на ${ruMonth(month)} не задан.`;
+    }
+  }
+  if (closing.size || (state.closing || []).length) {
+    await kvPut(env, "closed:" + uid, JSON.stringify(closed));
+    const st = await getState(env, uid);
+    st.closing = [];
+    await putState(env, uid, st);
+  }
 
+  const widths = [39.7, 27.7, 24.7, 28.7, 44.7, 55.7, 33.7, 19.7];
   for (const brand of brands) {
-    const data = (out.brands || []).find((b) => b.brand.trim().toLowerCase() === brand.toLowerCase()) || { visits: [], replace: [] };
-    const rows = new Map(data.visits.map((r) => [r.id, r]));
-    const sheet = [
-      band(`${brand} · Итоги за ${from}–${to}`, 2),
-      band(`Период открыт. На ${ruDate(now.day)} зафиксировано: ${countLabel(list)}. Итоги KPI и вознаграждение подводятся в конце месяца.`, 0),
-    ];
-    // KPI и выплата: план и факт вносит администратор, прирост считается по закупкам
-    const k = (kpi[month] || {})[brand];
-    const mine = buys.filter((b) => b.brand === brand && b.order_date.slice(0, 7) === month);
-    const gain = (b) => (typeof b.order_kg === "number" && typeof b.base_kg === "number" ? Math.max(0, round3(b.order_kg - b.base_kg)) : null);
-    if (k) {
-      const r = sheet.length + 2; // первая строка показателей
-      const line = (name, w, plan, fact, n) => ({ cells: [txt(name), num(w), num(plan), num(fact),
-        typeof plan === "number" && plan > 0 && typeof fact === "number" ? { v: `B${n}*D${n}/C${n}`, s: 0, t: "f" } : txt("")] });
-      sheet.push(
-        { cells: head(["Показатель", "Вес", "План", "Факт", "Вклад в итог KPI"]) },
-        line("Прирост заказов, кг", KPI_WEIGHTS.kg, k.plan_kg, round3(mine.reduce((n, b) => n + (gain(b) || 0), 0)), r),
-        line("Проходки", KPI_WEIGHTS.visits, k.plan_visits, typeof k.fact_visits === "number" ? k.fact_visits : list.filter((v) => !v.guest).length, r + 1),
-        line("Недельные отчёты", KPI_WEIGHTS.reports, k.plan_reports, k.fact_reports, r + 2),
-        { cells: [{ v: "Итого", s: 1 }, num(1), txt(""), txt(""), { v: `SUM(E${r}:E${r + 2})`, s: 1, t: "f" }] });
-      const money = mine.filter((b) => typeof b.order_amd === "number" && typeof b.base_amd === "number");
-      if (typeof k.share_rub === "number" || money.length) {
-        sheet.push(band("Выплата (предварительно, период открыт)", 1));
-        if (typeof k.share_rub === "number") sheet.push({ cells: [txt(`Доля ${brand}, ₽`), num(k.share_rub)] });
-        if (money.length) sheet.push({ cells: [txt("Бонус Вектор Сигма, AMD"),
-          num(Math.round(Math.max(0, money.reduce((n, b) => n + b.order_amd - b.base_amd, 0)) * BONUS_RATE * 100) / 100)] });
-      }
-    }
-    sheet.push(
-      band(`Проходки ${ruDate(list[0].date).slice(0, 5)}–${ruDate(list[list.length - 1].date)}`, 1),
-      { cells: head(["Дата", "Заведение", "Мастер", "Другие участники", "Что показывал", "Результат", "Ограничение"]) },
-      ...list.map((v) => {
-        const c = contacts.get(v.id) || { master: v.contact, others: "" };
-        const r = rows.get(v.id) || { showed: "", result: v.text, limit: "" };
-        return { cells: [v.date_label || ruDate(v.date), v.venue, c.master, c.others, r.showed, r.result, r.limit].map((x) => ({ v: x, s: 0 })) };
-      }));
-    if ((out.shelf || []).length) {
-      sheet.push(band("Полка заведения", 1),
-        { cells: head(["Заведение", "Бренд", "Формат", "Банок на полке", "Вкусов", "Наш или чужой"]) },
-        ...out.shelf.map((r) => ({ cells: [r.venue, r.brands, r.format, r.jars, r.flavors, r.ours].map((x) => ({ v: x, s: 0 })) })));
-    }
-    if ((data.replace || []).length) {
-      sheet.push(band("Что можно заменить", 1),
-        { cells: head(["Заведение", "Чужой бренд и вкус", "Его цена", "Наш бренд и вкус", "Наша цена", "Готовы менять"]) },
-        ...data.replace.map((r) => ({ cells: [r.venue, r.theirs, r.their_price, r.ours, r.our_price, r.ready].map((x) => ({ v: x, s: 0 })) })));
-    }
-    if (mine.length) {
-      sheet.push(band("Закупки с визитов", 1),
-        { cells: head(["Заведение", "Дата заказа", `Среднемесячная база заказов по бренду ${brand}, кг`, `Прирост по бренду ${brand}, кг`]) },
-        ...mine.map((b) => ({ cells: [txt(b.venue), txt(ruDate(b.order_date)), num(b.base_kg), num(gain(b))] })));
-    }
-    const bytes = buildXlsx(`${from}-${to}`, sheet, [39.7, 27.7, 24.7, 28.7, 44.7, 55.7, 33.7, 19.7]);
-    await sendFile(env, chats, bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      `${brand}_Армения_${month}.xlsx`, (`Отчёт для ${brand} за ${from}–${to}.` + (k ? "" : " План KPI на месяц не задан, блока KPI нет.") + (mine.length ? "" : " Закупок с визитов за месяц не внесено.")), keep);
+    if (!sheets[brand].length) continue;
+    await sendFile(env, chats, buildXlsx(sheets[brand], widths), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      `${brand}_Армения_${months[months.length - 1]}.xlsx`,
+      `Отчёт для ${brand}: листов ${sheets[brand].length} (${sheets[brand].map((x) => x.name).join("; ")}).` + notes[brand], keep);
   }
 }
 
+// Факты KPI бренда за месяц: план и факт от администратора, прирост по закупкам
+function kpiFacts(brand, month, list, kpi, buys) {
+  const k = (kpi[month] || {})[brand] || null;
+  const mine = buys.filter((b) => b.brand === brand && b.order_date.slice(0, 7) === month);
+  const gain = (b) => (typeof b.order_kg === "number" && typeof b.base_kg === "number" ? Math.max(0, round3(b.order_kg - b.base_kg)) : null);
+  const gainKg = round3(mine.reduce((n, b) => n + (gain(b) || 0), 0));
+  const visits = k && typeof k.fact_visits === "number" ? k.fact_visits : list.filter((v) => !v.guest).length;
+  const money = mine.filter((b) => typeof b.order_amd === "number" && typeof b.base_amd === "number");
+  const bonus = money.length ? Math.round(Math.max(0, money.reduce((n, b) => n + b.order_amd - b.base_amd, 0)) * BONUS_RATE * 100) / 100 : null;
+  const lines = [
+    ["Прирост заказов, кг", KPI_WEIGHTS.kg, k && k.plan_kg, gainKg],
+    ["Проходки", KPI_WEIGHTS.visits, k && k.plan_visits, visits],
+    ["Недельные отчёты", KPI_WEIGHTS.reports, k && k.plan_reports, k && k.fact_reports],
+  ];
+  const ok = (l) => typeof l[2] === "number" && l[2] > 0 && typeof l[3] === "number";
+  const total = lines.reduce((n, l) => n + (ok(l) ? (l[1] * l[3]) / l[2] : 0), 0);
+  const text = lines.map((l) => `${l[0]}: план ${l[2] ?? "не задан"}, факт ${l[3] ?? "нет данных"}`).join("; ") +
+    `; итог KPI ${Math.round(total * 1000) / 10}%` + (k && typeof k.share_rub === "number" ? `; доля бренда ${k.share_rub} ₽` : "") +
+    (bonus !== null ? `; бонус Вектор Сигма ${bonus} AMD` : "");
+  return { k, mine, gain, lines, ok, bonus, text };
+}
+
+// Лист одного месяца для одного бренда
+function monthSheet(brand, month, list, out, f, now, isClosing) {
+  const y = Number(month.slice(0, 4)), m = Number(month.slice(5, 7));
+  const from = `01.${month.slice(5, 7)}.${y}`;
+  const to = m === 12 ? `01.01.${y + 1}` : `01.${String(m + 1).padStart(2, "0")}.${y}`;
+  const head = (cells) => cells.map((c) => ({ v: c, s: 1 }));
+  const num = (v, st = 0) => (typeof v === "number" ? { v, s: st, t: "n" } : { v: "", s: 0 });
+  const txt = (v) => ({ v, s: 0 });
+  const band = (text, st) => ({ merge: true, cells: [{ v: text, s: st }] });
+  const data = (out.brands || []).find((b) => b.brand.trim().toLowerCase() === brand.toLowerCase()) || { visits: [], replace: [], payout_note: "" };
+  const contacts = new Map((out.contacts || []).map((c) => [c.id, c]));
+  const rowsById = new Map((data.visits || []).map((r) => [r.id, r]));
+
+  const sheet = [
+    band(`${brand} · Итоги за ${from}–${to}`, 2),
+    band(isClosing
+      ? `Период закрыт ${ruDate(now.day)}. Зафиксировано: ${countLabel(list)}.`
+      : `Период открыт. На ${ruDate(now.day)} зафиксировано: ${countLabel(list)}. KPI ниже показывает исполнение на эту дату; итоги и вознаграждение подводятся в конце месяца.`, 0),
+    { cells: head(["Показатель", "Вес", "План", "Факт", "Вклад в итог KPI", "Исполнение плана"]) },
+  ];
+  const r = sheet.length + 1; // первая строка показателей
+  f.lines.forEach((l, i) => sheet.push({ cells: [txt(l[0]), num(l[1], 3), num(l[2]), num(l[3], i === 0 ? 6 : 0),
+    f.ok(l) ? { v: `B${r + i}*D${r + i}/C${r + i}`, s: 4, t: "f" } : txt(""),
+    f.ok(l) ? { v: `D${r + i}/C${r + i}`, s: 4, t: "f" } : txt("")] }));
+  sheet.push({ cells: [{ v: "Итого", s: 1 }, num(1, 7), txt(""), txt(""), { v: `SUM(E${r}:E${r + 2})`, s: 5, t: "f" }] });
+  if (!f.k) sheet.push(band("План на этот месяц не задан, поэтому вклад в KPI не считается. План вносит администратор.", 0));
+  if ((f.k && typeof f.k.share_rub === "number") || f.bonus !== null) {
+    sheet.push(band(isClosing ? "Выплата" : "Выплата (предварительно, период открыт)", 1));
+    if (f.k && typeof f.k.share_rub === "number") sheet.push({ cells: [txt(`Доля ${brand}, ₽`), num(f.k.share_rub, 8)] });
+    if (f.bonus !== null) sheet.push({ cells: [txt("Бонус Вектор Сигма, AMD"), num(f.bonus, 9)] });
+  }
+  if (isClosing && (data.payout_note || "").trim()) {
+    sheet.push(band("Комментарий к итогам периода (черновик, проверьте перед отправкой бренду)", 1), band(data.payout_note.trim(), 0));
+  }
+  if (list.length) {
+    sheet.push(
+      band(`${ruDate(list[0].date).slice(0, 5)}–${ruDate(list[list.length - 1].date)} · ${countLabel(list)}`, 1),
+      { cells: head(["Дата", "Заведение", "Мастер", "Другие участники", "Что показывал", "Результат", "Ограничение"]) },
+      ...list.map((v) => {
+        const c = contacts.get(v.id) || { master: v.contact, others: "" };
+        const x = rowsById.get(v.id) || { showed: "", result: v.text, limit: "" };
+        return { cells: [v.date_label || ruDate(v.date), v.venue, c.master, c.others, x.showed, x.result, x.limit].map(txt) };
+      }));
+  }
+  if ((out.shelf || []).length) {
+    sheet.push(band("Полка заведения", 1),
+      { cells: head(["Заведение", "Бренд", "Формат", "Банок на полке", "Вкусов", "Наш или чужой"]) },
+      ...out.shelf.map((x) => ({ cells: [x.venue, x.brands, x.format, x.jars, x.flavors, x.ours].map(txt) })));
+  }
+  if ((data.replace || []).length) {
+    sheet.push(band("Что можно заменить", 1),
+      { cells: head(["Заведение", "Чужой бренд и вкус", "Его цена", "Наш бренд и вкус", "Наша цена", "Готовы менять"]) },
+      ...data.replace.map((x) => ({ cells: [x.venue, x.theirs, x.their_price, x.ours, x.our_price, x.ready].map(txt) })));
+  }
+  if (f.mine.length) {
+    sheet.push(band("Закупки с визитов", 1),
+      { cells: head(["Заведение", "Дата заказа", `Среднемесячная база заказов по бренду ${brand}, кг`, `Прирост по бренду ${brand}, кг`]) },
+      ...f.mine.map((b) => ({ cells: [txt(b.venue), txt(ruDate(b.order_date)), num(b.base_kg, 6), num(f.gain(b), 6)] })));
+  }
+  return { name: `${from}-${to}`, rows: sheet };
+}
+
 // Минимальный xlsx без библиотек: один лист, строки-тексты, жирные заголовки, перенос текста
-function buildXlsx(sheetName, rows, widths) {
+function buildXlsx(sheets, widths) {
   const x = (t) => esc(t).replace(/"/g, "&quot;").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   const col = (i) => String.fromCharCode(65 + i);
   const last = col(widths.length - 1);
-  const merges = [];
-  const body = rows.map((row, i) => {
-    const n = i + 1;
-    if (row.merge) merges.push(`<mergeCell ref="A${n}:${last}${n}"/>`);
-    return `<row r="${n}">` + row.cells.map((c, j) =>
-      c.v === "" || c.v == null ? "" :
-      c.t === "n" ? `<c r="${col(j)}${n}" s="${c.s}"><v>${Number(c.v)}</v></c>` :
-      c.t === "f" ? `<c r="${col(j)}${n}" s="${c.s}"><f>${x(c.v)}</f></c>` :
-      `<c r="${col(j)}${n}" t="inlineStr" s="${c.s}"><is><t xml:space="preserve">${x(c.v)}</t></is></c>`).join("") + `</row>`;
-  }).join("");
   const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
-  const files = {
-    "[Content_Types].xml": X + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
-    "_rels/.rels": X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
-    "xl/workbook.xml": X + `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${x(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
-    "xl/_rels/workbook.xml.rels": X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
-    "xl/styles.xml": X + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
-    "xl/worksheets/sheet1.xml": X + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>` +
+  const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const sheetXml = (rows) => {
+    const merges = [];
+    const body = rows.map((row, i) => {
+      const n = i + 1;
+      const cells = row.cells || [];
+      if (row.merge) merges.push(`<mergeCell ref="A${n}:${last}${n}"/>`);
+      return `<row r="${n}">` + cells.map((c, j) =>
+        !c || c.v === "" || c.v == null ? "" :
+        c.t === "n" ? `<c r="${col(j)}${n}" s="${c.s}"><v>${Number(c.v)}</v></c>` :
+        c.t === "f" ? `<c r="${col(j)}${n}" s="${c.s}"><f>${x(c.v)}</f></c>` :
+        `<c r="${col(j)}${n}" t="inlineStr" s="${c.s}"><is><t xml:space="preserve">${x(c.v)}</t></is></c>`).join("") + `</row>`;
+    }).join("");
+    return X + `<worksheet ${NS}><cols>` +
       widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("") +
       `</cols><sheetData>${body}</sheetData>` +
-      (merges.length ? `<mergeCells count="${merges.length}">${merges.join("")}</mergeCells>` : "") + `</worksheet>`,
+      (merges.length ? `<mergeCells count="${merges.length}">${merges.join("")}</mergeCells>` : "") + `</worksheet>`;
   };
+  // стили: 0 обычный, 1 жирный, 2 заголовок, 3 «0%», 4 «0,0%», 5 жирный «0,0%», 6 «0,00», 7 жирный «0%», 8 «# ##0», 9 «# ##0,00»
+  const xf = (font, fmt) => `<xf numFmtId="${fmt}" fontId="${font}" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>`;
+  const files = {
+    "[Content_Types].xml": X + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("") +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+    "_rels/.rels": X + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    "xl/workbook.xml": X + `<workbook ${NS} xmlns:r="${REL}"><sheets>` +
+      sheets.map((sh, i) => `<sheet name="${x(sh.name.slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("") + `</sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("") +
+      `<Relationship Id="rId${sheets.length + 1}" Type="${REL}/styles" Target="styles.xml"/></Relationships>`,
+    "xl/styles.xml": X + `<styleSheet ${NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="0.0%"/></numFmts><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="10">` +
+      xf(0, 0) + xf(1, 0) + xf(2, 0) + xf(0, 9) + xf(0, 164) + xf(1, 164) + xf(0, 2) + xf(1, 9) + xf(0, 3) + xf(0, 4) +
+      `</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+  };
+  sheets.forEach((sh, i) => { files[`xl/worksheets/sheet${i + 1}.xml`] = sheetXml(sh.rows); });
   return zipStore(files);
 }
 
@@ -1016,6 +1118,7 @@ async function seed(env, uid) {
       { venue: "Art Lounge Bar", order_date: "2026-11-30", brand: "Satyr", order_kg: 0.8, base_kg: 0.4, order_amd: 42000, base_amd: 21100 },
     ]));
   }
+  if (!(await kvGet(env, "closed:" + uid))) await kvPut(env, "closed:" + uid, JSON.stringify(SEED_CLOSED));
   const st = await getState(env, uid);
   st.stale = true;
   await putState(env, uid, st);
@@ -1116,6 +1219,10 @@ function ambassadorId(env) {
   const admins = ids(env.ADMIN_IDS);
   const rest = ids(env.ALLOWED_IDS).filter((x) => !admins.includes(x));
   return rest.length === 1 ? rest[0] : "";
+}
+function ruMonth(month) {
+  const m = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+  return m[Number(month.slice(5, 7)) - 1] + " " + month.slice(0, 4);
 }
 function reportBrands(env) { return String(env.REPORT_BRANDS || "").split(",").map((b) => b.trim()).filter(Boolean); }
 function round3(n) { return Math.round(n * 1000) / 1000; }
