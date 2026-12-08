@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.7 · 22";
+const CODE_VERSION = "3.8 · 23";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -473,12 +473,20 @@ function keyboard(env, admin, pending) {
 // Оболочка мини-приложения: берёт у Telegram подпись «кто открыл» и по ней запрашивает отчёт.
 const APP_SHELL = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Отчёт</title>
 <style>body{margin:0;font:16px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;background:#f8f7f2;color:#22362f;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center}p{max-width:320px;padding:24px}</style>
-<script src="https://telegram.org/js/telegram-web-app.js"></script></head><body><p id="m">Открываю отчёт…</p><script>
+</head><body><p id="m">Открываю отчёт…</p><script>
 (function () {
-  var m = document.getElementById("m"), tg = window.Telegram && window.Telegram.WebApp;
-  if (!tg || !tg.initData) { m.textContent = "Этот отчёт открывается только кнопкой «Открыть отчёт» в боте."; return; }
-  try { tg.ready(); tg.expand(); } catch (e) {}
-  fetch("/app/report", { method: "POST", body: tg.initData })
+  // Подпись Telegram передаёт прямо в адресе окна, поэтому страница не зависит от загрузки скрипта с telegram.org
+  // (он в части сетей недоступен). Скрипт подключается следом и нужен только чтобы развернуть окно.
+  var m = document.getElementById("m"), init = "";
+  try { init = new URLSearchParams(location.hash.slice(1)).get("tgWebAppData") || ""; } catch (e) {}
+  if (!init) try { init = sessionStorage.getItem("tgInit") || ""; } catch (e) {}
+  if (!init && window.Telegram && window.Telegram.WebApp) init = window.Telegram.WebApp.initData || "";
+  if (!init) { m.textContent = "Этот отчёт открывается только кнопкой «Открыть отчёт» в боте."; return; }
+  try { sessionStorage.setItem("tgInit", init); } catch (e) {}
+  var sc = document.createElement("script"); sc.async = true; sc.src = "https://telegram.org/js/telegram-web-app.js";
+  sc.onload = function () { try { window.Telegram.WebApp.ready(); window.Telegram.WebApp.expand(); } catch (e) {} };
+  document.head.appendChild(sc);
+  fetch("/app/report", { method: "POST", body: init })
     .then(function (r) { return r.text().then(function (t) { return { ok: r.ok, t: t }; }); })
     .then(function (x) { if (!x.ok) { m.textContent = x.t; return; } document.open(); document.write(x.t); document.close(); })
     .catch(function () { m.textContent = "Не получилось загрузить отчёт. Закройте окно и нажмите кнопку ещё раз."; });
