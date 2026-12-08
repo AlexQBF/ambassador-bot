@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.4 · 19";
+const CODE_VERSION = "3.5 · 20";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -1257,6 +1257,54 @@ function monthSheet(brand, month, list, out, f, now, isClosing) {
 }
 
 // Минимальный xlsx без библиотек: один лист, строки-тексты, жирные заголовки, перенос текста
+// Значение ячейки с формулой считаем сами и кладём в файл рядом с формулой: предпросмотр в Telegram,
+// на телефоне и в «Быстром просмотре» формулы не пересчитывает и без этого показывает пустые клетки.
+// Понимает числа, проценты, + - * /, скобки, ссылки A1, диапазоны и SUM, ROUND, MAX, MIN.
+function cellValue(rows, i, j, depth) {
+  const c = rows[i] && (rows[i].cells || [])[j];
+  if (!c || c.v === "" || c.v == null) return 0;
+  if (c.t === "n") return Number(c.v);
+  if (c.t !== "f") return 0;
+  if (depth > 20) return null;
+  const src = String(c.v).replace(/\s+/g, "").replace(/^=/, "").toUpperCase();
+  let p = 0;
+  const ref = () => { const m = /^([A-Z])(\d+)/.exec(src.slice(p)); if (!m) return null; p += m[0].length; return [Number(m[2]) - 1, m[1].charCodeAt(0) - 65]; };
+  const bad = () => { throw new Error("formula"); };
+  const expr = () => { let v = term(); while (src[p] === "+" || src[p] === "-") { const o = src[p++], r = term(); v = o === "+" ? v + r : v - r; } return v; };
+  const term = () => { let v = unary(); while (src[p] === "*" || src[p] === "/") { const o = src[p++], r = unary(); if (o === "/" && r === 0) bad(); v = o === "*" ? v * r : v / r; } return v; };
+  const unary = () => (src[p] === "-" ? (p++, -unary()) : src[p] === "+" ? (p++, unary()) : pct(atom()));
+  const pct = (v) => { while (src[p] === "%") { p++; v /= 100; } return v; };
+  const args = () => {
+    const list = [];
+    for (;;) {
+      const at = p, a = ref();
+      if (a && src[p] === ":") { p++; const b = ref(); if (!b) bad();
+        for (let r = a[0]; r <= b[0]; r++) for (let k = a[1]; k <= b[1]; k++) { const v = cellValue(rows, r, k, depth + 1); if (v === null) bad(); list.push(v); } }
+      else { p = at; list.push(expr()); }
+      if (src[p] === "," || src[p] === ";") { p++; continue; }
+      if (src[p] === ")") { p++; return list; }
+      bad();
+    }
+  };
+  const atom = () => {
+    if (src[p] === "(") { p++; const v = expr(); if (src[p++] !== ")") bad(); return v; }
+    const num = /^\d+(\.\d+)?/.exec(src.slice(p));
+    if (num) { p += num[0].length; return Number(num[0]); }
+    const fn = /^(SUM|ROUND|MAX|MIN)\(/.exec(src.slice(p));
+    if (fn) { p += fn[0].length; const a = args();
+      if (fn[1] === "SUM") return a.reduce((x, y) => x + y, 0);
+      if (fn[1] === "MAX") return Math.max(...a);
+      if (fn[1] === "MIN") return Math.min(...a);
+      const k = Math.pow(10, a[1] || 0); return Math.round(a[0] * k) / k; }
+    const a = ref();
+    if (!a) bad();
+    const v = cellValue(rows, a[0], a[1], depth + 1);
+    if (v === null) bad();
+    return v;
+  };
+  try { const v = expr(); return p === src.length && Number.isFinite(v) ? Math.round(v * 1e10) / 1e10 : null; } catch (e) { return null; }
+}
+
 function buildXlsx(sheets, widths) {
   const x = (t) => esc(t).replace(/"/g, "&quot;").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
   const col = (i) => String.fromCharCode(65 + i);
@@ -1264,6 +1312,7 @@ function buildXlsx(sheets, widths) {
   const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
   const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
   const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const calc = (rows, i, j) => cellValue(rows, i, j, 0);
   const sheetXml = (rows) => {
     const merges = [];
     const body = rows.map((row, i) => {
@@ -1273,7 +1322,7 @@ function buildXlsx(sheets, widths) {
       return `<row r="${n}">` + cells.map((c, j) =>
         !c || c.v === "" || c.v == null ? "" :
         c.t === "n" ? `<c r="${col(j)}${n}" s="${c.s}"><v>${Number(c.v)}</v></c>` :
-        c.t === "f" ? `<c r="${col(j)}${n}" s="${c.s}"><f>${x(c.v)}</f></c>` :
+        c.t === "f" ? `<c r="${col(j)}${n}" s="${c.s}"><f>${x(c.v)}</f>${calc(rows, i, j) === null ? "" : `<v>${calc(rows, i, j)}</v>`}</c>` :
         `<c r="${col(j)}${n}" t="inlineStr" s="${c.s}"><is><t xml:space="preserve">${x(c.v)}</t></is></c>`).join("") + `</row>`;
     }).join("");
     return X + `<worksheet ${NS}><cols>` +
