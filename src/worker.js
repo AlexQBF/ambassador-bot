@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.0 · 15";
+const CODE_VERSION = "3.1 · 16";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -444,7 +444,7 @@ function plain(text) { return String(text || "").trim().toLowerCase().replace(/^
 async function intake(env, uid, message, admin, foreign, sender) {
   const now = localNow();
   const hist = JSON.parse((await kvGet(env, "hist:" + sender)) || "[]").filter((h) => Date.now() - h.at < 3 * 3600000);
-  const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+  const kpi = await loadKpi(env, uid);
   const buys = await loadBuys(env, uid);
   const state = await getState(env, uid);
   const all = await loadVisits(env, uid);
@@ -641,7 +641,7 @@ async function applyDraft(env, uid, draft, admin, state, now) {
   }
 
   if (admin) {
-    const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+    const kpi = await loadKpi(env, uid);
     const buys = await loadBuys(env, uid);
     const brands = reportBrands(env);
     const canon = (b) => brands.find((x) => x.toLowerCase() === String(b || "").trim().toLowerCase());
@@ -808,7 +808,7 @@ async function produce(env, uid, now, reqs, auto) {
   const stamp = ruDate(now.day) + " " + now.time;
   let cache = JSON.parse((await kvGet(env, "files:" + uid)) || "null");
   if (!cache || cache.v !== CODE_VERSION || !cache.brands) cache = { v: CODE_VERSION, html: null, brands: {} };
-  const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+  const kpi = await loadKpi(env, uid);
   const buys = await loadBuys(env, uid);
   const deliver = async (chats, f, built) => {
     for (const chat of chats) {
@@ -940,6 +940,18 @@ async function ensureSummaries(env, uid, all, state, now) {
 }
 
 // Сделки амбассадора. У каждой свой номер (С1, С2…), чтобы администратор мог сослаться на неё.
+// План и факт. За стартовый период (ноябрь 2026) цифры взяты из листов «Итоги за 15.11–01.12.2026»
+// и дописываются один раз, если база загружена из старого отчёта и ноября в ней ещё нет.
+async function loadKpi(env, uid) {
+  const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+  if (!kpi["2026-11"] && (await kvGet(env, "closed:" + uid) || "").includes('"2026-11"')) {
+    const base = { plan_visits: 15, fact_visits: 8, plan_reports: 2, fact_reports: 2, share_rub: 15000 };
+    kpi["2026-11"] = { DEUS: { ...base, plan_kg: 4.4 }, Satyr: { ...base, plan_kg: 4.55 } };
+    await kvPut(env, "kpi:" + uid, JSON.stringify(kpi));
+  }
+  return kpi;
+}
+
 async function loadBuys(env, uid) {
   const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]");
   let changed = false;
@@ -1238,24 +1250,26 @@ function renderReport(env, sum, all, now, kpi, buys) {
       c: v.contact || "", g: v.guest ? 1 : 0, t: v.text, s: v.shelf || "", n: lastRec && v.created_day === lastRec ? 1 : 0 })),
   };
 
-  // план и факт текущего месяца
-  const month = now.day.slice(0, 7);
-  const k = kpi[month] || {};
+  // план и факт по каждому месяцу, где есть проходки, план или сделки
   const brands = reportBrands(env);
-  const plans = brands.map((b) => (k[b] || {}).plan_visits).filter((x) => typeof x === "number");
-  const facts = brands.map((b) => (k[b] || {}).fact_visits).filter((x) => typeof x === "number");
-  const visitsFact = facts.length ? Math.max(...facts) : all.filter((v) => v.date.slice(0, 7) === month && !v.guest).length;
   const num = (n) => String(round3(n)).replace(".", ",");
-  const card = (title, fact, plan, unit) => {
-    const pct = typeof plan === "number" && plan > 0 ? Math.min(100, Math.round((fact / plan) * 100)) : null;
-    return `<div class="k"><small>${esc(title)}</small><b>${num(fact)}${unit}${pct === null ? "" : ` <span>из ${num(plan)}${unit}</span>`}</b>` +
+  const kpiMonths = [...new Set([now.day.slice(0, 7), ...all.map((v) => v.date.slice(0, 7)), ...Object.keys(kpi), ...buys.map((b) => b.order_date.slice(0, 7))])].sort().reverse();
+  const monthKpi = (month) => {
+    const k = kpi[month] || {};
+    const plans = brands.map((b) => (k[b] || {}).plan_visits).filter((x) => typeof x === "number");
+    const facts = brands.map((b) => (k[b] || {}).fact_visits).filter((x) => typeof x === "number");
+    return [{ t: "Проходки", f: facts.length ? Math.max(...facts) : all.filter((v) => v.date.slice(0, 7) === month && !v.guest).length, p: plans.length ? Math.max(...plans) : null, u: "" },
+      ...brands.map((b) => ({ t: `${b}, кг с продаж амбассадора`, u: " кг", p: typeof (k[b] || {}).plan_kg === "number" ? k[b].plan_kg : null,
+        f: round3(buys.filter((x) => x.brand === b && x.order_date.slice(0, 7) === month).reduce((n, x) => n + (gainOf(x) || 0), 0)) }))];
+  };
+  data.kpi = Object.fromEntries(kpiMonths.map((m) => [m, monthKpi(m)]));
+  const card = (c) => {
+    const pct = typeof c.p === "number" && c.p > 0 ? Math.min(100, Math.round((c.f / c.p) * 100)) : null;
+    return `<div class="k"><small>${esc(c.t)}</small><b>${num(c.f)}${c.u}${pct === null ? "" : ` <span>из ${num(c.p)}${c.u}</span>`}</b>` +
       (pct === null ? `<em>план не задан</em>` : `<div class="bar"><i style="width:${pct}%"></i></div><em>${pct}%</em>`) + `</div>`;
   };
-  const kpiStrip = `<section class="kpi"><h2>План и факт: ${esc(ruMonth(month))}</h2><div class="ks">` +
-    card("Проходки", visitsFact, plans.length ? Math.max(...plans) : null, "") +
-    brands.map((b) => card(`${b}, кг с продаж амбассадора`,
-      buys.filter((x) => x.brand === b && x.order_date.slice(0, 7) === month).reduce((n, x) => n + (gainOf(x) || 0), 0), (k[b] || {}).plan_kg, " кг")).join("") +
-    `</div></section>`;
+  const kpiStrip = `<section class="kpi" id="kpi">` + kpiMonths.map((m) =>
+    `<h2>План и факт: ${esc(ruMonth(m))}</h2><div class="ks">${data.kpi[m].map(card).join("")}</div>`).join("") + `</section>`;
 
   // запасной вид без скриптов: недели, внутри дни, внутри проходки
   const sumHtml = (s) => (!s ? "" : `<aside>${s.headline ? `<p><b>${esc(s.headline)}</b></p>` : ""}<ul>${(s.points || []).map((p) => `<li>${esc(p)}</li>`).join("")}</ul></aside>`);
@@ -1273,7 +1287,7 @@ function renderReport(env, sum, all, now, kpi, buys) {
     `h1{font:bold clamp(30px,5vw,48px)/1.05 Georgia,serif;margin:.2em 0 .1em}h2{font-size:20px;margin:0 0 10px}h3{margin:26px 0 6px;color:#276554}small,em{color:#5b7068;font-style:normal;font-size:13px}` +
     `p{margin:.4em 0 .8em}a{color:#186247}aside{background:#e2eee6;padding:14px 18px;border-radius:10px;margin:8px 0 14px}aside ul{margin:6px 0 0;padding-left:20px}li{margin:6px 0}` +
     `article{padding:12px 0;border-bottom:1px solid #d5dad3}` +
-    `.kpi{margin:22px 0 26px}.ks{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.k{background:#fff;border:1px solid #d5dad3;border-radius:12px;padding:14px 16px}` +
+    `.kpi{margin:22px 0 26px}.kpi h2{margin-top:18px}.kh{display:flex;align-items:center;gap:10px;margin-bottom:10px}.kh h2{margin:0}.ks{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.k{background:#fff;border:1px solid #d5dad3;border-radius:12px;padding:14px 16px}` +
     `.k b{display:block;font-size:26px;line-height:1.2;margin:4px 0 8px}.k b span{font-size:15px;font-weight:400;color:#5b7068}.bar{height:8px;background:#e6ebe6;border-radius:5px;overflow:hidden;margin-bottom:4px}.bar i{display:block;height:100%;background:#276554;border-radius:5px}` +
     `.tools{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 18px}.seg{display:inline-flex;border:1px solid #276554;border-radius:10px;overflow:hidden}` +
     `.seg button{border:0;background:#fff;color:#276554;padding:9px 18px;font:inherit;cursor:pointer}.seg button.on{background:#276554;color:#fff}` +
@@ -1340,6 +1354,34 @@ function clientApp() {
   tools.appendChild(seg); tools.appendChild(q); tools.appendChild(ven); tools.appendChild(reset);
   var wrap = el("div", "wrap"), side = el("div", "side"), main = el("div");
   wrap.appendChild(side); wrap.appendChild(main);
+  var kpiBox = document.getElementById("kpi"), kpiKeys = Object.keys(D.kpi || {}).sort();
+  function fmt(n) { return String(Math.round(n * 1000) / 1000).replace(".", ","); }
+  function shiftMonth(m, n) { return iso(new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1))).slice(0, 7); }
+  // план и факт показываются за тот месяц, который открыт в календаре
+  function renderKpi() {
+    if (!kpiBox) return;
+    kpiBox.innerHTML = "";
+    var m = S.cal, cards = D.kpi[m], head = el("div", "kh"), a = el("button", "btn", "‹"), b = el("button", "btn", "›");
+    a.onclick = function () { S.cal = shiftMonth(m, -1); renderKpi(); renderCal(); };
+    b.onclick = function () { S.cal = shiftMonth(m, 1); renderKpi(); renderCal(); };
+    a.disabled = !kpiKeys.length || m <= kpiKeys[0]; b.disabled = !kpiKeys.length || m >= kpiKeys[kpiKeys.length - 1];
+    head.appendChild(a); head.appendChild(el("h2", "", "План и факт: " + MN[+m.slice(5, 7) - 1].toLowerCase() + " " + m.slice(0, 4))); head.appendChild(b);
+    kpiBox.appendChild(head);
+    if (!cards) { kpiBox.appendChild(el("p", "empty", "За этот месяц нет ни проходок, ни плана.")); return; }
+    var row = el("div", "ks");
+    cards.forEach(function (c) {
+      var k = el("div", "k"), val = el("b", "", fmt(c.f) + c.u), has = typeof c.p === "number" && c.p > 0;
+      k.appendChild(el("small", "", c.t));
+      if (has) { val.appendChild(document.createTextNode(" ")); val.appendChild(el("span", "", "из " + fmt(c.p) + c.u)); }
+      k.appendChild(val);
+      if (has) {
+        var pct = Math.min(100, Math.round(c.f / c.p * 100)), bar = el("div", "bar"), fill = el("i");
+        fill.style.width = pct + "%"; bar.appendChild(fill); k.appendChild(bar); k.appendChild(el("em", "", pct + "%"));
+      } else k.appendChild(el("em", "", "план не задан"));
+      row.appendChild(k);
+    });
+    kpiBox.appendChild(row);
+  }
   app.appendChild(tools); app.appendChild(wrap);
 
   bDay.onclick = function () { S.mode = "day"; if (!byDay[S.sel]) S.sel = nearest(S.sel); render(); };
@@ -1356,8 +1398,8 @@ function clientApp() {
     var cal = el("div", "cal"), h = el("div", "calh");
     var prev = el("button", "btn", "‹"), next = el("button", "btn", "›");
     var y = +S.cal.slice(0, 4), m = +S.cal.slice(5, 7);
-    prev.onclick = function () { var d = new Date(Date.UTC(y, m - 2, 1)); S.cal = iso(d).slice(0, 7); renderCal(); };
-    next.onclick = function () { var d = new Date(Date.UTC(y, m, 1)); S.cal = iso(d).slice(0, 7); renderCal(); };
+    prev.onclick = function () { var d = new Date(Date.UTC(y, m - 2, 1)); S.cal = iso(d).slice(0, 7); renderKpi(); renderCal(); };
+    next.onclick = function () { var d = new Date(Date.UTC(y, m, 1)); S.cal = iso(d).slice(0, 7); renderKpi(); renderCal(); };
     h.appendChild(prev); h.appendChild(el("b", "", MN[m - 1] + " " + y)); h.appendChild(next);
     var g = el("div", "grid");
     ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].forEach(function (w) { g.appendChild(el("span", "", w)); });
@@ -1469,7 +1511,7 @@ function clientApp() {
     listByDay(wl, box);
   }
 
-  function render() { renderCal(); renderMain(); }
+  function render() { renderKpi(); renderCal(); renderMain(); }
   render();
 }
 
