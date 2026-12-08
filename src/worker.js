@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "2.6 · 10";
+const CODE_VERSION = "2.7 · 11";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -108,9 +108,27 @@ ${QUESTIONS}
 close_day ставь true, только если он прямо сказал, что проходки на сегодня закончены и аудио больше
 не будет, либо ответил «да» на вопрос бота, закончил ли он проходки. Если ответил, что ещё будут, false.
 
-reply: короткий ответ ему на «ты», одна-три строки: что ты записал (заведение, суть), чтобы он мог
-проверить, что понят верно. Без вопросов из списка (их бот добавит сам), без разметки.
-Если сообщение не про проходки (вопрос, приветствие, проверка), ответь по делу и visits оставь пустым.
+ПОДТВЕРЖДЕНИЕ. Ничего не записывается сразу. Всё, что ты возвращаешь в visits (а у администратора ещё
+в kpi, purchases, close_month, reopen_month), становится черновиком: бот покажет человеку твой reply и
+попросит подтвердить. Запись, правка и удаление выполняются только после его «да».
+draft_action:
+- "new": есть что записать, изменить или удалить. Верни ПОЛНЫЙ черновик. Если черновик уже ждёт
+  подтверждения, а человек его поправил, ответил на твои вопросы или добавил ещё что-то, верни весь
+  черновик заново с учётом сказанного: пункты, которые остаются, тоже повтори; note каждой проходки —
+  полный текст новых фактов по ней с учётом уточнений. Для проходки, которой ещё нет в базе, id пустой.
+- "confirm": черновик есть, и человек подтвердил его («да», «всё так», «верно», «записывай», «удаляй»).
+  visits, kpi и purchases оставь пустыми.
+- "cancel": человек отказался от черновика («отмена», «не надо», «не записывай», «не удаляй»).
+- "none": записывать нечего и черновик не затронут (вопрос, приветствие, закрытие дня без новых фактов).
+Если человек подтвердил и тут же что-то добавил или поправил, это "new".
+«Да» относится к черновику, если он есть; к вопросу бота о закрытии дня — только если черновика нет.
+
+reply при "new": начни со слов «Понял так:» и коротко перечисли, что будет записано, изменено или удалено.
+По каждой проходке: заведение, дата, с кем говорил и суть в одну-две строки. При удалении назови, что
+именно удаляется: номер, заведение, дата. Не пиши «записал» или «удалил»: пока ничего не сделано.
+Вопросы из списка и просьбу подтвердить не добавляй, их добавит бот. Без разметки.
+reply при "confirm" и "cancel": пустая строка, бот ответит сам.
+reply при "none": ответь по делу, коротко.
 kpi и purchases заполняет только администратор; для амбассадора они всегда пустые,
 а close_month и reopen_month — пустые строки.`;
 }
@@ -162,13 +180,15 @@ const ADMIN_PROMPT = `
 - Закрытие месяца. Если он просит закрыть месяц («закрой декабрь», «подведи итоги ноября»), верни
   close_month в виде ГГГГ-ММ. Если просит снова открыть закрытый месяц («открой ноябрь»), верни
   reopen_month. В остальных случаях оба поля — пустые строки.
-- В reply коротко перечисли, что записано или изменено, чтобы он мог проверить.`;
+- Для администратора действует то же подтверждение: в reply перечисли, что именно будет изменено или
+  удалено (номера проходок, заведения, даты, цифры KPI и закупок), чтобы он мог сверить перед «да».`;
 
 const INTAKE_SCHEMA = {
   type: "object", additionalProperties: false,
-  required: ["reply", "close_day", "close_month", "reopen_month", "visits", "kpi", "purchases"],
+  required: ["reply", "draft_action", "close_day", "close_month", "reopen_month", "visits", "kpi", "purchases"],
   properties: {
     reply: { type: "string" },
+    draft_action: { type: "string", enum: ["new", "confirm", "cancel", "none"] },
     close_day: { type: "boolean" },
     close_month: { type: "string" }, reopen_month: { type: "string" },
     kpi: {
@@ -285,10 +305,12 @@ export default {
   async scheduled(event, env) {
     try {
       await initDb(env);
+      await autoSeed(env);
       const now = localNow();
       const rows = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'state:%'").all();
       for (const row of rows.results || []) {
         const uid = row.k.slice(6);
+        if (ambassadorId(env) && uid !== ambassadorId(env)) continue; // старые отдельные базы (тесты) не трогаем
         try {
           await tick(env, uid, JSON.parse(row.v), now);
         } catch (err) {
@@ -318,12 +340,14 @@ async function handleUpdate(update, env) {
   const text = (msg.text || "").trim();
 
   if (text === "/id") return void await send(env, chatId, "Ваш номер: " + uid);
+  await autoSeed(env);
   const admin = ids(env.ADMIN_IDS).includes(uid);
   if (!admin && !ids(env.ALLOWED_IDS).includes(uid)) {
     return void await send(env, chatId, "Доступа к боту нет. Ваш номер: " + uid);
   }
   // администратор работает с данными амбассадора; без AMBASSADOR_ID — со своими (для проверки)
-  const target = admin && ambassadorId(env) ? ambassadorId(env) : uid;
+  // одна общая база: и администраторы, и все из ALLOWED_IDS работают с данными амбассадора
+  const target = ambassadorId(env) || uid;
   if (admin && (text === "/start" || text === "/help")) {
     return void await send(env, chatId,
       "Вы администратор" + (target !== uid ? " и работаете с проходками амбассадора." : ". Амбассадор не определён (в ALLOWED_IDS не один человек и AMBASSADOR_ID пустой), поэтому данные у вас свои, отдельные.") + "\n\n" +
@@ -377,7 +401,7 @@ async function handleUpdate(update, env) {
     } else {
       await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
     }
-    const answer = await intake(env, target, report, admin, target !== uid, uid);
+    const answer = await intake(env, target, report, admin, admin && target !== uid, uid);
     await send(env, chatId, answer, msg.message_id);
     if (media) await sendTranscript(env, chatId, report);
   } catch (err) {
@@ -399,6 +423,8 @@ async function intake(env, uid, message, admin, foreign, sender) {
   const state = await getState(env, uid);
   const all = await loadVisits(env, uid);
   const byId = new Map(all.map((v) => [v.id, v]));
+  let draft = JSON.parse((await kvGet(env, "draft:" + sender)) || "null");
+  if (draft && (draft.uid !== uid || Date.now() - draft.at > 24 * 3600000)) draft = null;
 
   const focusIds = new Set(state.focus || []);
   const since = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
@@ -424,30 +450,136 @@ async function intake(env, uid, message, admin, foreign, sender) {
       ? "Бот недавно спросил его, закончил ли он проходки на сегодня." : "",
     admin ? "Бренды отчётов: " + (reportBrands(env).join(", ") || "—") + "\nKPI сейчас: " + JSON.stringify(kpi) +
       "\nЗакупки сейчас: " + JSON.stringify(buys) : "",
+    "Черновик, который ждёт подтверждения (ещё НЕ записан):\n" + (draft ? JSON.stringify({
+      visits: draft.visits.map((v) => ({ id: v.id, mode: v.mode, guest: v.guest, date: v.date, date_label: v.date_label, venue: v.venue,
+        contact: v.contact, shelf: v.shelf, note: v.note, "уже спрашивал номера": v.asked })),
+      kpi: draft.kpi, purchases: draft.purchases, close_month: draft.close_month, reopen_month: draft.reopen_month }) : "нет"),
     (admin ? "Новое сообщение администратора:\n" : "Новое сообщение амбассадора:\n") + message,
   ].filter(Boolean).join("\n\n");
 
   const out = await askModel(env, intakePrompt(env) + (admin ? ADMIN_PROMPT : ""), input, "intake", INTAKE_SCHEMA, "low");
 
-  const questions = [];
-  const touched = [];
-  const warnings = [];
-  let changed = false; // были правки или удаления: отчёт надо обновить
-  for (const item of out.visits || []) {
-    let v = item.id ? byId.get(item.id.trim()) : null;
+  const hasWrites = (out.visits || []).some((v) => (v.id || "").trim() || (v.note || "").trim() || (v.venue || "").trim()) ||
+    (admin && ((out.kpi || []).length || (out.purchases || []).length || isMonth(out.close_month) || isMonth(out.reopen_month)));
+  let action = hasWrites ? "new" : out.draft_action === "new" ? "none" : out.draft_action || "none";
+  if ((action === "confirm" || action === "cancel") && !draft) action = "none";
+
+  let answer = (out.reply || "").trim();
+  let res = { changed: false, touched: [], lines: [] };
+
+  if (action === "new") {
+    // черновик: ничего не пишем, показываем и ждём «да»
+    const questions = [];
+    const warnings = [];
+    const visits = [];
+    for (const item of out.visits || []) {
+      const v = (item.id || "").trim() ? byId.get(item.id.trim()) : null;
+      let mode = item.mode || "add";
+      if (v && mode !== "add" && !admin && v.created_day !== now.day) {
+        warnings.push(`${v.venue} (${v.date_label || v.date}): править и удалять можно только в день записи, старую проходку можно только дополнить.`);
+        if (mode === "delete") continue;
+        mode = "add";
+      }
+      if (!v && (mode === "delete" || (!(item.note || "").trim() && !(item.venue || "").trim()))) continue;
+      const prev = ((draft && draft.visits) || []).find((d) => (v ? d.id === v.id : !d.id && d.venue === item.venue));
+      const asked = [...new Set([...((v && v.asked) || []), ...((prev && prev.asked) || [])])];
+      for (const q of admin ? [] : item.ask || []) {
+        if (questions.length >= MAX_QUESTIONS) break;
+        if (!q.text || asked.includes(q.n)) continue;
+        asked.push(q.n);
+        questions.push(q.text.trim());
+      }
+      visits.push({ id: v ? v.id : "", mode, guest: item.guest === true, date: item.date, date_label: item.date_label,
+        venue: item.venue, contact: item.contact, shelf: item.shelf, note: item.note, asked });
+    }
+    draft = { uid, at: Date.now(), admin, visits,
+      kpi: admin ? out.kpi || [] : [], purchases: admin ? out.purchases || [] : [],
+      close_month: admin && isMonth(out.close_month) ? out.close_month : "",
+      reopen_month: admin && isMonth(out.reopen_month) ? out.reopen_month : "" };
+    const empty = !visits.length && !draft.kpi.length && !draft.purchases.length && !draft.close_month && !draft.reopen_month;
+    answer = answer || "Понял так.";
+    if (warnings.length) answer += "\n\n" + warnings.join("\n");
+    if (empty) {
+      draft = null;
+      await kvDel(env, "draft:" + sender);
+    } else {
+      await kvPut(env, "draft:" + sender, JSON.stringify(draft));
+      if (questions.length) answer += "\n\nУточни, пожалуйста:\n" + questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
+      answer += admin
+        ? "\n\nВерно? Ответьте «да», и я выполню. Пока ничего не изменено."
+        : questions.length
+          ? "\n\nОтветь на вопросы или скажи «да», если всё верно и добавить нечего: тогда запишу как есть. Пока ничего не записано."
+          : "\n\nВсё так? Скажи «да», и я запишу. Если что-то не так, поправь. Пока ничего не записано.";
+    }
+  } else if (action === "confirm") {
+    res = await applyDraft(env, uid, draft, admin, state, now);
+    await kvDel(env, "draft:" + sender);
+    draft = null;
+    answer = res.lines.join("\n") || "Записывать было нечего.";
+  } else if (action === "cancel") {
+    await kvDel(env, "draft:" + sender);
+    draft = null;
+    answer = admin ? "Отменено, ничего не изменено." : "Отменил, ничего не записано.";
+  } else {
+    answer = answer || "Понял.";
+    if (draft && !out.close_day) answer += admin
+      ? "\n\nНапоминаю: действие выше ждёт подтверждения. «Да» — выполнить, «отмена» — не выполнять."
+      : "\n\nНапоминаю: запись выше ещё не подтверждена. Скажи «да», чтобы записать, или «отмена».";
+  }
+
+  if (res.changed) state.stale = true;
+  if (foreign) { // администратор не трогает ход дня амбассадора
+    if (res.changed) { await putState(env, uid, state); answer += "\n\nЧтобы отчёты обновились сейчас, отправьте /report."; }
+    await saveHist(env, sender, hist, message, answer);
+    return answer;
+  }
+  if (res.touched.length) {
+    state.open = true; state.day = now.day; state.focus = res.touched;
+    if (state.askedClose !== now.day) state.askedClose = "";
+  }
+  if (out.close_day) {
+    if (draft) {
+      answer += "\n\nДень пока не закрываю: сначала подтверди запись выше («да») или отмени её.";
+    } else {
+      state.open = false;
+      if (state.stale || !(await kvGet(env, "report:" + uid))) {
+        state.needReport = true; state.tries = 0;
+        answer += "\n\nДень закрыл. Отчёт пришлю файлами через пару минут.";
+      } else {
+        answer += "\n\nДень закрыл. Новых данных с прошлого отчёта нет, отчёт не менялся.";
+      }
+    }
+  }
+  state.lastBot = answer.slice(0, 1500);
+  await putState(env, uid, state);
+  await saveHist(env, sender, hist, message, answer);
+  return answer;
+}
+
+function isMonth(m) { return /^\d{4}-\d{2}$/.test(m || ""); }
+
+// Выполнение подтверждённого черновика: запись, правка и удаление проходок, KPI, закупки, месяцы
+async function applyDraft(env, uid, draft, admin, state, now) {
+  admin = admin && draft.admin;
+  const res = { changed: false, touched: [], lines: [] };
+  const byId = new Map((await loadVisits(env, uid)).map((v) => [v.id, v]));
+  const label = (v) => `${v.id} · ${v.venue} · ${v.date_label || ruDate(v.date)}`;
+
+  for (const item of draft.visits || []) {
+    let v = item.id ? byId.get(item.id) : null;
     const note = (item.note || "").trim();
     let mode = item.mode || "add";
     if (v && mode !== "add" && !admin && v.created_day !== now.day) {
-      warnings.push(`${v.venue} (${v.date_label || v.date}): править и удалять можно только в день записи, старую проходку можно только дополнить.`);
-      if (mode === "delete") continue;
+      if (mode === "delete") { res.lines.push(`Не удалил ${label(v)}: удалять можно только в день записи.`); continue; }
       mode = "add";
     }
     if (mode === "delete") {
-      if (v) { v.deleted = 1; v.dirty = 0; await saveVisit(env, uid, v); byId.delete(v.id); changed = true; }
+      if (v) { v.deleted = 1; v.dirty = 0; await saveVisit(env, uid, v); byId.delete(v.id); res.changed = true; res.lines.push("Удалил: " + label(v)); }
       continue;
     }
+    const isNew = !v;
     if (!v) {
-      if (!note && !item.venue) continue;
+      if (!note && !(item.venue || "").trim()) continue;
       v = {
         id: await nextId(env, uid), date: validDay(item.date) || now.day, date_label: "",
         venue: (item.venue || "Заведение не названо").trim(), contact: "", shelf: "",
@@ -465,95 +597,88 @@ async function intake(env, uid, message, admin, foreign, sender) {
     if (item.shelf && item.shelf.trim()) v.shelf = item.shelf.trim();
     if (mode === "rewrite" && note) v.notes = [];
     if (note) v.notes.push({ at: now.day + " " + now.time, text: note });
-    v.dirty = 1; changed = true;
-    for (const q of admin ? [] : item.ask || []) {
-      if (questions.length >= MAX_QUESTIONS) break;
-      if (!q.text || v.asked.includes(q.n)) continue;
-      v.asked.push(q.n);
-      questions.push(q.text.trim());
-    }
+    v.asked = [...new Set([...(v.asked || []), ...(item.asked || [])])];
+    v.dirty = 1; res.changed = true;
     await saveVisit(env, uid, v);
-    touched.push(v.id);
-  }
-
-  let answer = (out.reply || "").trim() || "Записал.";
-  if (warnings.length) answer += "\n\n" + warnings.join("\n");
-  if (questions.length) {
-    answer += "\n\nУточни, пожалуйста:\n" + questions.map((q, i) => `${i + 1}. ${q}`).join("\n");
+    res.touched.push(v.id);
+    res.lines.push((isNew ? (v.guest ? "Записал контакт с гостями: " : "Записал: ") : mode === "rewrite" ? "Исправил: " : "Дополнил: ") + label(v));
   }
 
   if (admin) {
+    const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
+    const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]");
     const brands = reportBrands(env);
     const canon = (b) => brands.find((x) => x.toLowerCase() === String(b || "").trim().toLowerCase());
     let kpiChanged = false, buysChanged = false;
-    for (const k of out.kpi || []) {
+    for (const k of draft.kpi || []) {
       const brand = canon(k.brand);
-      if (!brand || !/^\d{4}-\d{2}$/.test(k.month || "")) continue;
+      if (!brand || !isMonth(k.month)) continue;
       const row = ((kpi[k.month] = kpi[k.month] || {})[brand] = kpi[k.month][brand] || {});
+      let touched = false;
       for (const f of ["plan_kg", "plan_visits", "plan_reports", "fact_visits", "fact_reports", "share_rub"]) {
-        if (typeof k[f] === "number") { row[f] = k[f]; kpiChanged = true; }
+        if (typeof k[f] === "number") { row[f] = k[f]; touched = true; }
       }
+      if (touched) { kpiChanged = true; res.lines.push(`KPI обновлён: ${brand}, ${ruMonth(k.month)}`); }
     }
-    for (const b of out.purchases || []) {
+    for (const b of draft.purchases || []) {
       const brand = canon(b.brand);
       if (!brand || !validDay(b.order_date) || !(b.venue || "").trim()) continue;
       const venue = b.venue.trim();
       const i = buys.findIndex((x) => x.brand === brand && x.order_date === b.order_date && x.venue.toLowerCase() === venue.toLowerCase());
-      if (b.action === "delete") { if (i >= 0) { buys.splice(i, 1); buysChanged = true; } continue; }
+      const name = `${venue}, ${ruDate(b.order_date)}, ${brand}`;
+      if (b.action === "delete") { if (i >= 0) { buys.splice(i, 1); buysChanged = true; res.lines.push("Закупка удалена: " + name); } continue; }
       const row = i >= 0 ? buys[i] : { venue, order_date: b.order_date, brand };
       for (const f of ["order_kg", "base_kg", "order_amd", "base_amd"]) if (typeof b[f] === "number") row[f] = b[f];
       if (i < 0) buys.push(row);
       buysChanged = true;
+      res.lines.push("Закупка записана: " + name);
     }
     if (kpiChanged) await kvPut(env, "kpi:" + uid, JSON.stringify(kpi));
     if (buysChanged) await kvPut(env, "buys:" + uid, JSON.stringify(buys));
-    if (kpiChanged || buysChanged) changed = true;
+    if (kpiChanged || buysChanged) res.changed = true;
 
-    const isMonth = (m) => /^\d{4}-\d{2}$/.test(m || "");
-    if (isMonth(out.close_month) || isMonth(out.reopen_month)) {
+    if (draft.close_month || draft.reopen_month) {
       const closed = JSON.parse((await kvGet(env, "closed:" + uid)) || "{}");
-      if (isMonth(out.reopen_month) && closed[out.reopen_month]) {
-        delete closed[out.reopen_month];
+      if (draft.reopen_month && closed[draft.reopen_month]) {
+        delete closed[draft.reopen_month];
         await kvPut(env, "closed:" + uid, JSON.stringify(closed));
-        state.closing = (state.closing || []).filter((m) => m !== out.reopen_month);
-        answer += "\n\n" + (`Месяц ${ruMonth(out.reopen_month)} снова открыт: его лист будет собираться из проходок заново.`);
-        changed = true;
+        state.closing = (state.closing || []).filter((m) => m !== draft.reopen_month);
+        res.lines.push(`Месяц ${ruMonth(draft.reopen_month)} снова открыт: его лист будет собираться из проходок заново.`);
+        res.changed = true;
       }
-      if (isMonth(out.close_month)) {
-        if (closed[out.close_month]) {
-          answer += "\n\n" + (`Месяц ${ruMonth(out.close_month)} уже закрыт, его лист не меняется. Чтобы пересчитать, сначала скажите «открой ${ruMonth(out.close_month)}».`);
+      if (draft.close_month) {
+        if (closed[draft.close_month]) {
+          res.lines.push(`Месяц ${ruMonth(draft.close_month)} уже закрыт, его лист не меняется. Чтобы пересчитать, сначала скажите «открой ${ruMonth(draft.close_month)}».`);
         } else {
-          state.closing = [...new Set([...(state.closing || []), out.close_month])];
-          answer += "\n\n" + (`Месяц ${ruMonth(out.close_month)} будет закрыт при сборке отчётов: посчитаю KPI и выплату, напишу черновик комментария и зафиксирую лист.`);
-          changed = true;
+          state.closing = [...new Set([...(state.closing || []), draft.close_month])];
+          res.lines.push(`Месяц ${ruMonth(draft.close_month)} будет закрыт при сборке отчётов: посчитаю KPI и выплату, напишу черновик комментария и зафиксирую лист.`);
+          res.changed = true;
         }
       }
     }
   }
+  return res;
+}
 
-  if (changed) state.stale = true;
-  if (foreign) { // администратор не трогает ход дня амбассадора
-    if (changed) { await putState(env, uid, state); answer += "\n\nЧтобы отчёты обновились сейчас, отправьте /report."; }
-    await saveHist(env, sender, hist, message, answer);
-    return answer;
-  }
-  if (touched.length) {
-    state.open = true; state.day = now.day; state.focus = touched;
-    if (state.askedClose !== now.day) state.askedClose = "";
-  }
-  if (out.close_day) {
-    state.open = false;
-    if (state.stale || !(await kvGet(env, "report:" + uid))) {
-      state.needReport = true; state.tries = 0;
-      answer += "\n\nДень закрыл. Отчёт пришлю файлами через пару минут.";
-    } else {
-      answer += "\n\nДень закрыл. Новых данных с прошлого отчёта нет, отчёт не менялся.";
+// Черновики амбассадора, которые он не подтвердил: чтобы рассказ не потерялся, новые факты
+// записываются при сборке отчёта. Удаления и действия администратора без «да» не выполняются.
+async function applyPendingDrafts(env, uid, state, now) {
+  const rows = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'draft:%'").all();
+  let changed = false;
+  for (const row of rows.results || []) {
+    const d = JSON.parse(row.v);
+    if (d.uid !== uid) continue;
+    if (!d.admin && (d.visits || []).length && d.visits.every((v) => v.mode === "add")) {
+      for (const v of d.visits) if (v.note) v.note += " (Записано без подтверждения амбассадора.)";
+      const res = await applyDraft(env, uid, d, false, state, now);
+      changed = changed || res.changed;
+      if (res.lines.length) await send(env, row.k.slice(6), "Ты не подтвердил запись, я сохранил её как есть, чтобы не потерялась:\n" + res.lines.join("\n"));
+      await kvDel(env, row.k);
+    } else if (Date.now() - d.at > 24 * 3600000) {
+      await kvDel(env, row.k);
     }
   }
-  state.lastBot = answer.slice(0, 1500);
-  await putState(env, uid, state);
-  await saveHist(env, sender, hist, message, answer);
-  return answer;
+  return changed;
 }
 
 async function saveHist(env, sender, hist, message, answer) {
@@ -569,6 +694,7 @@ async function tick(env, uid, state, now) {
     await putState(env, uid, state);
     const chats = [...new Set([uid, ...ids(env.REPORT_IDS), ...(state.reportBy ? [state.reportBy] : [])])];
     try {
+      if (await applyPendingDrafts(env, uid, state, now)) { state.stale = true; await putState(env, uid, state); }
       const saved = state.stale ? null : JSON.parse((await kvGet(env, "files:" + uid)) || "null");
       if (saved && saved.items && saved.items.length && (await loadVisits(env, uid)).length) {
         // с прошлого отчёта ничего не менялось: ИИ не зовём, присылаем тот же отчёт
@@ -1068,6 +1194,7 @@ async function kvGet(env, k) {
 async function kvPut(env, k, v) {
   await env.DB.prepare("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(k, v).run();
 }
+async function kvDel(env, k) { await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind(k).run(); }
 async function getState(env, uid) {
   const raw = await kvGet(env, "state:" + uid);
   return raw ? JSON.parse(raw) : { open: false, day: "", askedClose: "", needReport: false, tries: 0, focus: [], lastBot: "" };
@@ -1097,6 +1224,18 @@ function visitNotes(v) {
   const notes = (v.notes || []).map((n) => n.text);
   if (!notes.length && v.text) notes.push(v.text);
   return notes.join(" / ");
+}
+
+// Амбассадору из AMBASSADOR_ID история загружается сама, один раз, если его база пуста
+let seedChecked = false;
+async function autoSeed(env) {
+  const uid = String(env.AMBASSADOR_ID || "").trim();
+  if (seedChecked || !uid) return;
+  seedChecked = true;
+  if (await kvGet(env, "seeded:" + uid)) return;
+  const had = await env.DB.prepare("SELECT count(*) AS c FROM visits WHERE uid = ?").bind(uid).first();
+  if (!had.c) await seed(env, uid);
+  await kvPut(env, "seeded:" + uid, "1");
 }
 
 // Загрузка проходок из прежнего отчёта человеку с номером id (только если у него ещё пусто)
