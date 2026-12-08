@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.8 · 23";
+const CODE_VERSION = "3.9 · 24";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -396,6 +396,9 @@ async function handleUpdate(update, env) {
   const target = ambassadorId(env) || uid;
   const brands = reportBrands(env);
 
+  if (text === "/check" || text === "/version") {
+    return void await send(env, chatId, "Версия бота: " + CODE_VERSION + ".", msg.message_id, keyboard(env, admin, false));
+  }
   if (admin && (text === "/start" || text === "/help")) {
     return void await send(env, chatId,
       "Вы администратор и работаете с проходками амбассадора. Всё пишется или наговаривается обычными словами; перед любым изменением я покажу, как понял, и дождусь «да».\n\n" +
@@ -404,7 +407,8 @@ async function handleUpdate(update, env) {
       "— сделку амбассадора: «новая сделка, DEUS, 3 кг, Cali, заказ № 123»; можно без заведения и номера;\n" +
       "— правку любой проходки: «в Cali 3 декабря говорил не с Мосо, а с Нареком», «удали проходку в Ghost от 22 ноября»;\n" +
       "— закрытие месяца: «закрой декабрь».\n\n" +
-      "Отчёты выгружаются кнопками внизу: HTML-отчёт и таблица по каждому бренду отдельно. Файл приходит только тому, кто нажал.",
+      "Отчёты выгружаются кнопками внизу: HTML-отчёт и таблица по каждому бренду отдельно. Файл приходит только тому, кто нажал. " +
+      "Кнопка «Открыть отчёт» показывает отчёт прямо в Telegram, всегда со свежими данными.",
       0, keyboard(env, true, false));
   }
   if (text === "/start" || text === "/help") {
