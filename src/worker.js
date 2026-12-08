@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.1 · 16";
+const CODE_VERSION = "3.2 · 17";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -1295,10 +1295,10 @@ function renderReport(env, sum, all, now, kpi, buys) {
     `.btn{font:inherit;border:1px solid #b9c4bd;background:#fff;color:#243833;border-radius:10px;padding:8px 12px;cursor:pointer}.btn[disabled]{opacity:.35;cursor:default}` +
     `.wrap{display:grid;grid-template-columns:316px minmax(0,1fr);gap:30px;align-items:start}.side{position:sticky;top:14px}` +
     `.cal{background:#fff;border:1px solid #d5dad3;border-radius:14px;padding:14px}.calh{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.calh b{font-size:16px}` +
-    `.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:3px}.grid span{text-align:center;font-size:12px;color:#5b7068;padding:4px 0}` +
+    `.grid{display:grid;grid-template-columns:30px repeat(7,1fr);gap:3px;align-items:center}.grid span{text-align:center;font-size:12px;color:#5b7068;padding:4px 0}` +
     `.c{position:relative;aspect-ratio:1;border:0;border-radius:9px;background:none;font:inherit;font-size:14px;color:#9aa8a1;cursor:pointer;padding:0}` +
     `.c.in{color:#243833}.c.has{background:#e2eee6;color:#1c4a3d;font-weight:600}.c.wk{box-shadow:inset 0 0 0 2px #9cc5b3}.c.sel{background:#276554;color:#fff;box-shadow:none}` +
-    `.c sup{position:absolute;top:2px;right:4px;font-size:10px;font-weight:400;opacity:.8}.leg{margin-top:10px;display:block}` +
+    `.c sup{position:absolute;top:2px;right:4px;font-size:10px;font-weight:400;opacity:.8}.wkb{height:26px;border:1px solid #d5dad3;border-radius:7px;background:#fff;color:#9aa8a1;font:inherit;font-size:12px;cursor:pointer;padding:0}.wkb.has{border-color:#276554;color:#276554;font-weight:600}.wkb.sel{background:#276554;color:#fff}.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:-4px 0 16px}.tab{border:1px solid #d5dad3;border-radius:11px;background:#faf8f3;padding:9px 12px;text-align:left;font:inherit;color:#5b7068;cursor:pointer;display:grid;gap:1px}.tab .tt{font-size:12px;text-transform:uppercase;letter-spacing:.05em}.tab .tp{font-weight:700;font-size:16px;color:#243833}.tab .th{font-size:12px}.tab.on{background:#276554;border-color:#276554;color:#d9eae2}.tab.on .tp{color:#fff}.lnk{display:block;border:0;background:none;font:inherit;color:#186247;cursor:pointer;padding:12px 0 0;text-align:left;text-decoration:underline}.sub{margin-top:14px;font-size:13px;color:#5b7068}.leg{margin-top:10px;display:block}` +
     `.card{background:#fff;border:1px solid #d5dad3;border-radius:14px;padding:18px 20px;margin-bottom:18px}.kick{text-transform:uppercase;letter-spacing:.06em;font-size:12px;color:#276554;font-weight:600}` +
     `.card h2{font:bold 26px/1.15 Georgia,serif;margin:4px 0 8px}.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.chip{background:#eef1ec;border-radius:20px;padding:3px 11px;font-size:13px;color:#3c5249}` +
     `.lead{font-size:18px;font-weight:600;line-height:1.35;margin:0 0 8px}.card ul{margin:0;padding-left:20px}.nav{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}` +
@@ -1344,14 +1344,14 @@ function clientApp() {
   S.cal = S.sel.slice(0, 7);
 
   // каркас
-  var tools = el("div", "tools"), seg = el("div", "seg");
-  var bDay = el("button", "", "День"), bWeek = el("button", "", "Неделя");
-  seg.appendChild(bDay); seg.appendChild(bWeek);
+  var tools = el("div", "tools");
+  var MS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+  function tiny(s) { var d = pd(s); return d.getUTCDate() + " " + MS[d.getUTCMonth()]; }
   var q = el("input"); q.type = "search"; q.placeholder = "Поиск: заведение, имя, вкус, бренд";
   var ven = el("select"); ven.appendChild(new Option("Все заведения", ""));
   Object.keys(venues).sort(function (a, b) { return a.localeCompare(b, "ru"); }).forEach(function (n) { ven.appendChild(new Option(n + " (" + venues[n] + ")", n)); });
   var reset = el("button", "btn", "Сбросить");
-  tools.appendChild(seg); tools.appendChild(q); tools.appendChild(ven); tools.appendChild(reset);
+  tools.appendChild(q); tools.appendChild(ven); tools.appendChild(reset);
   var wrap = el("div", "wrap"), side = el("div", "side"), main = el("div");
   wrap.appendChild(side); wrap.appendChild(main);
   var kpiBox = document.getElementById("kpi"), kpiKeys = Object.keys(D.kpi || {}).sort();
@@ -1384,8 +1384,19 @@ function clientApp() {
   }
   app.appendChild(tools); app.appendChild(wrap);
 
-  bDay.onclick = function () { S.mode = "day"; if (!byDay[S.sel]) S.sel = nearest(S.sel); render(); };
-  bWeek.onclick = function () { S.mode = "week"; render(); };
+  // две вкладки на карточке итога: один и тот же период в двух масштабах
+  function tabs(card) {
+    var w = monday(S.sel), row = el("div", "tabs");
+    function tab(mode, title, period, hint) {
+      var b = el("button", "tab" + (S.mode === mode ? " on" : ""));
+      b.appendChild(el("span", "tt", title)); b.appendChild(el("span", "tp", period)); b.appendChild(el("span", "th", hint));
+      b.onclick = function () { S.mode = mode; if (mode === "day" && !byDay[S.sel]) { var inWeek = dayKeys.filter(function (d) { return monday(d) === w; }); S.sel = inWeek.length ? inWeek[inWeek.length - 1] : nearest(S.sel); } render(); };
+      row.appendChild(b);
+    }
+    tab("day", "По дням", tiny(S.sel), "итог одного выхода");
+    tab("week", "По неделям", tiny(w) + " – " + tiny(add(w, 6)), "сводка всех выходов за неделю");
+    card.appendChild(row);
+  }
   q.oninput = function () { S.q = q.value.trim(); render(); };
   ven.onchange = function () { S.ven = ven.value; render(); };
   reset.onclick = function () { S.q = ""; S.ven = ""; q.value = ""; ven.value = ""; render(); };
@@ -1402,21 +1413,28 @@ function clientApp() {
     next.onclick = function () { var d = new Date(Date.UTC(y, m, 1)); S.cal = iso(d).slice(0, 7); renderKpi(); renderCal(); };
     h.appendChild(prev); h.appendChild(el("b", "", MN[m - 1] + " " + y)); h.appendChild(next);
     var g = el("div", "grid");
-    ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].forEach(function (w) { g.appendChild(el("span", "", w)); });
+    ["Нед.", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].forEach(function (w) { g.appendChild(el("span", "", w)); });
     var first = S.cal + "-01", start = monday(first), selWeek = monday(S.sel), searching = S.q || S.ven;
     for (var i = 0; i < 42; i++) {
       var d = add(start, i);
       if (i >= 35 && d.slice(0, 7) !== S.cal) break;
+      if (i % 7 === 0) { // кнопка недели: сколько проходок за строку
+        var cnt = 0; for (var j = 0; j < 7; j++) cnt += (byDay[add(d, j)] || []).length;
+        var wb = el("button", "wkb" + (cnt ? " has" : "") + (!searching && S.mode === "week" && d === selWeek ? " sel" : ""), cnt ? String(cnt) : "·");
+        wb.title = cnt ? "Сводка недели: " + pl(cnt, "проходка", "проходки", "проходок") : "На этой неделе проходок не было";
+        (function (d) { wb.onclick = function () { S.q = ""; S.ven = ""; q.value = ""; ven.value = ""; S.mode = "week"; go(d); }; })(d);
+        g.appendChild(wb);
+      }
       var c = el("button", "c", String(pd(d).getUTCDate()));
       if (d.slice(0, 7) === S.cal) c.className += " in";
       if (byDay[d]) { c.className += " has"; c.appendChild(el("sup", "", String(byDay[d].length))); c.title = pl(byDay[d].length, "проходка", "проходки", "проходок"); }
       if (!searching && S.mode === "week" && monday(d) === selWeek) c.className += " wk";
       if (!searching && S.mode === "day" && d === S.sel) c.className += " sel";
-      (function (d) { c.onclick = function () { S.q = ""; S.ven = ""; q.value = ""; ven.value = ""; go(d); }; })(d);
+      (function (d) { c.onclick = function () { S.q = ""; S.ven = ""; q.value = ""; ven.value = ""; S.mode = "day"; go(d); }; })(d);
       g.appendChild(c);
     }
     cal.appendChild(h); cal.appendChild(g);
-    cal.appendChild(el("small", "leg", "Закрашены дни с проходками, цифра — сколько их было. Нажми на день."));
+    cal.appendChild(el("small", "leg", "Число — итог одного дня. Кнопка в колонке «Нед.» — сводка всей недели."));
     side.appendChild(cal);
   }
 
@@ -1460,7 +1478,6 @@ function clientApp() {
 
   function renderMain() {
     main.innerHTML = "";
-    bDay.className = S.mode === "day" ? "on" : ""; bWeek.className = S.mode === "week" ? "on" : "";
     reset.style.display = S.q || S.ven ? "" : "none";
     var card = el("div", "card"), box = el("div");
     main.appendChild(card); main.appendChild(box);
@@ -1480,12 +1497,16 @@ function clientApp() {
       return;
     }
 
+    tabs(card);
     if (S.mode === "day") {
       var list = byDay[S.sel] || [];
       card.appendChild(el("div", "kick", "Итог дня"));
       card.appendChild(el("h2", "", longDate(S.sel) + ", " + WD[pd(S.sel).getUTCDay()]));
       if (list.length) { chips(card, list); summary(card, D.days[S.sel], "Саммари этого дня ещё не собрано."); }
       else card.appendChild(el("p", "empty", "В этот день проходок не было."));
+      var up = el("button", "lnk", "Сводка этой недели: " + weekTitle(monday(S.sel)) + " →");
+      up.onclick = function () { S.mode = "week"; render(); };
+      card.appendChild(up);
       stepper(card, dayKeys, S.sel, "предыдущий день", "следующий день", go);
       list.forEach(function (v) { box.appendChild(visitCard(v)); });
       return;
@@ -1497,6 +1518,7 @@ function clientApp() {
     if (wl.length) {
       chips(card, wl).appendChild(el("span", "chip", pl(wd.length, "день в полях", "дня в полях", "дней в полях")));
       summary(card, D.weeks[w], "Саммари этой недели ещё не собрано.");
+      card.appendChild(el("div", "sub", "Дни этой недели — нажми, чтобы открыть итог дня"));
       var ul = el("ul", "dl");
       wd.slice().reverse().forEach(function (d) {
         var li = el("li"), b = el("button");
