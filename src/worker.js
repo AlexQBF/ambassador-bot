@@ -5,7 +5,7 @@
 
 import { SEED_VISITS } from "./seed.js";
 
-const CODE_VERSION = "2.5 · 8";
+const CODE_VERSION = "2.5 · 9";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -1001,15 +1001,24 @@ function visitNotes(v) {
 async function seed(env, uid) {
   await initDb(env);
   if (!uid || !ids(env.ALLOWED_IDS).includes(uid)) return { ok: false, error: "укажите id из ALLOWED_IDS: /seed?key=…&id=номер" };
-  const had = await env.DB.prepare("SELECT count(*) AS c FROM visits WHERE uid = ?").bind(uid).first();
-  if (had.c) return { ok: false, error: "у этого номера уже есть проходки; сначала /reset в боте" };
+  // удалённые проходки не мешают: строки с теми же номерами будут заменены
+  if ((await loadVisits(env, uid)).length) return { ok: false, error: "у этого номера есть действующие проходки; сначала удалите их через администратора" };
   let max = 0;
   for (const s of SEED_VISITS) {
     await saveVisit(env, uid, { ...s, notes: [], asked: [], created_day: "", dirty: 0 });
     max = Math.max(max, Number(s.id.slice(ID_PREFIX.length)) || 0);
   }
   await kvPut(env, "seq:" + uid, String(max));
-  await putState(env, uid, await getState(env, uid));
+  // закупка с визитов из того же отчёта: заказ Art Lounge № 69671443 от 30.11.2026
+  if (!(await kvGet(env, "buys:" + uid))) {
+    await kvPut(env, "buys:" + uid, JSON.stringify([
+      { venue: "Art Lounge Bar", order_date: "2026-11-30", brand: "DEUS", order_kg: 1.25, base_kg: 1.033, order_amd: 32500, base_amd: 27066.67 },
+      { venue: "Art Lounge Bar", order_date: "2026-11-30", brand: "Satyr", order_kg: 0.8, base_kg: 0.4, order_amd: 42000, base_amd: 21100 },
+    ]));
+  }
+  const st = await getState(env, uid);
+  st.stale = true;
+  await putState(env, uid, st);
   return { ok: true, loaded: SEED_VISITS.length, next: ID_PREFIX + String(max + 1).padStart(3, "0") };
 }
 
