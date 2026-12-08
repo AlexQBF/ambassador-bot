@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.5 · 20";
+const CODE_VERSION = "3.6 · 21";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -1191,7 +1191,7 @@ function kpiFacts(brand, month, list, kpi, buys) {
   const text = lines.map((l) => `${l[0]}: план ${l[2] ?? "не задан"}, факт ${l[3] ?? "нет данных"}`).join("; ") +
     `; итог KPI ${Math.round(total * 1000) / 10}%` + (k && typeof k.share_rub === "number" ? `; доля бренда ${k.share_rub} ₽` : "") +
     (bonus !== null ? `; бонус Вектор Сигма ${bonus} AMD` : "");
-  return { k, mine, gain, lines, ok, bonus, text };
+  return { k, mine, gain, lines, ok, bonus, text, total, counted: lines.filter(ok).length };
 }
 
 // Лист одного месяца для одного бренда
@@ -1407,16 +1407,34 @@ function renderReport(env, sum, all, now, kpi, buys) {
     const facts = brands.map((b) => (k[b] || {}).fact_visits).filter((x) => typeof x === "number");
     return [{ t: "Проходки", f: facts.length ? Math.max(...facts) : all.filter((v) => v.date.slice(0, 7) === month && !v.guest).length, p: plans.length ? Math.max(...plans) : null, u: "" },
       ...brands.map((b) => ({ t: `${b}, кг с продаж амбассадора`, u: " кг", p: typeof (k[b] || {}).plan_kg === "number" ? k[b].plan_kg : null,
-        f: round3(buys.filter((x) => x.brand === b && x.order_date.slice(0, 7) === month).reduce((n, x) => n + (gainOf(x) || 0), 0)) }))];
+        f: round3(buys.filter((x) => x.brand === b && x.order_date.slice(0, 7) === month).reduce((n, x) => n + (gainOf(x) || 0), 0)) })),
+      (() => {
+        const rp = brands.map((b) => (k[b] || {}).plan_reports).filter((x) => typeof x === "number");
+        const rf = brands.map((b) => (k[b] || {}).fact_reports).filter((x) => typeof x === "number");
+        return { t: "Недельные отчёты", u: "", p: rp.length ? Math.max(...rp) : null, f: rf.length ? Math.max(...rf) : 0 };
+      })()];
   };
   data.kpi = Object.fromEntries(kpiMonths.map((m) => [m, monthKpi(m)]));
+  // общее выполнение KPI по каждому бренду: тот же расчёт, что в таблицах брендов
+  data.kpiNote = `Веса: заказы ${Math.round(KPI_WEIGHTS.kg * 100)}%, проходки ${Math.round(KPI_WEIGHTS.visits * 100)}%, недельные отчёты ${Math.round(KPI_WEIGHTS.reports * 100)}%.`;
+  data.kpiTotal = Object.fromEntries(kpiMonths.map((m) => {
+    const list = all.filter((v) => v.date.slice(0, 7) === m);
+    return [m, brands.map((b) => { const f = kpiFacts(b, m, list, kpi, buys); return { t: b, n: f.counted, pct: f.counted ? Math.round(f.total * 1000) / 10 : null }; })];
+  }));
+  const totalHtml = (m) => {
+    const t = data.kpiTotal[m].filter((x) => x.pct !== null);
+    if (!t.length) return "";
+    return `<div class="kt"><small>Общее выполнение KPI</small><div class="kv">${t.map((x) => `<span>${esc(x.t)} <b>${num(x.pct)}%</b></span>`).join("")}</div>` +
+      `<em>${data.kpiNote}` +
+      `${t.some((x) => x.n < 3) ? " Посчитано не по всем показателям: где-то не задан план или факт." : ""}</em></div>`;
+  };
   const card = (c) => {
     const pct = typeof c.p === "number" && c.p > 0 ? Math.min(100, Math.round((c.f / c.p) * 100)) : null;
     return `<div class="k"><small>${esc(c.t)}</small><b>${num(c.f)}${c.u}${pct === null ? "" : ` <span>из ${num(c.p)}${c.u}</span>`}</b>` +
       (pct === null ? `<em>план не задан</em>` : `<div class="bar"><i style="width:${pct}%"></i></div><em>${pct}%</em>`) + `</div>`;
   };
   const kpiStrip = `<section class="kpi" id="kpi">` + kpiMonths.map((m) =>
-    `<h2>План и факт: ${esc(ruMonth(m))}</h2><div class="ks">${data.kpi[m].map(card).join("")}</div>`).join("") + `</section>`;
+    `<h2>План и факт: ${esc(ruMonth(m))}</h2><div class="ks">${data.kpi[m].map(card).join("")}</div>${totalHtml(m)}`).join("") + `</section>`;
 
   // запасной вид без скриптов: недели, внутри дни, внутри проходки
   const sumHtml = (s) => (!s ? "" : `<aside>${s.headline ? `<p><b>${esc(s.headline)}</b></p>` : ""}<ul>${(s.points || []).map((p) => `<li>${esc(p)}</li>`).join("")}</ul></aside>`);
@@ -1436,6 +1454,7 @@ function renderReport(env, sum, all, now, kpi, buys) {
     `article{padding:12px 0;border-bottom:1px solid #d5dad3}` +
     `.kpi{margin:22px 0 26px}.kpi h2{margin-top:18px}.kh{display:flex;align-items:center;gap:10px;margin-bottom:10px}.kh h2{margin:0}.ks{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.k{background:#fff;border:1px solid #d5dad3;border-radius:12px;padding:14px 16px}` +
     `.k b{display:block;font-size:26px;line-height:1.2;margin:4px 0 8px}.k b span{font-size:15px;font-weight:400;color:#5b7068}.bar{height:8px;background:#e6ebe6;border-radius:5px;overflow:hidden;margin-bottom:4px}.bar i{display:block;height:100%;background:#276554;border-radius:5px}` +
+    `.kt{margin-top:12px;background:#276554;color:#fff;border-radius:12px;padding:14px 16px}.kt small{display:block;color:#cfe3da;font-size:13px;text-transform:uppercase;letter-spacing:.06em}.kv{display:flex;flex-wrap:wrap;gap:6px 28px;margin:6px 0}.kv span{font-size:17px}.kv b{font-size:26px;margin-left:4px}.kt em{display:block;font-style:normal;font-size:13px;color:#cfe3da}` +
     `.tools{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 18px}.seg{display:inline-flex;border:1px solid #276554;border-radius:10px;overflow:hidden}` +
     `.seg button{border:0;background:#fff;color:#276554;padding:9px 18px;font:inherit;cursor:pointer}.seg button.on{background:#276554;color:#fff}` +
     `.tools input,.tools select{font:inherit;font-size:16px;height:46px;padding:0 14px;border:1px solid #b9c4bd;border-radius:10px;background-color:#fff;color:#243833;min-width:0;margin:0;-webkit-appearance:none;appearance:none;outline:none}` +
@@ -1538,6 +1557,15 @@ function clientApp() {
       row.appendChild(k);
     });
     kpiBox.appendChild(row);
+    var tot = ((D.kpiTotal || {})[m] || []).filter(function (x) { return x.pct !== null; });
+    if (tot.length) {
+      var box = el("div", "kt"), vals = el("div", "kv"), part = false;
+      box.appendChild(el("small", "", "Общее выполнение KPI"));
+      tot.forEach(function (x) { var sp = el("span", "", x.t + " "); sp.appendChild(el("b", "", fmt(x.pct) + "%")); vals.appendChild(sp); if (x.n < 3) part = true; });
+      box.appendChild(vals);
+      box.appendChild(el("em", "", D.kpiNote + (part ? " Посчитано не по всем показателям: где-то не задан план или факт." : "")));
+      kpiBox.appendChild(box);
+    }
   }
   app.appendChild(tools); app.appendChild(wrap);
 
