@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.3 · 18";
+const CODE_VERSION = "3.4 · 19";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -116,7 +116,7 @@ close_day ставь true, только если он прямо сказал, �
 не будет, либо ответил «да» на вопрос бота, закончил ли он проходки. Если ответил, что ещё будут, false.
 
 ПОДТВЕРЖДЕНИЕ. Ничего не записывается сразу. Всё, что ты возвращаешь в visits (а у администратора ещё
-в kpi, purchases, close_month, reopen_month), становится черновиком: бот покажет человеку твой reply и
+в kpi, purchases, sheet_edits, close_month, reopen_month), становится черновиком: бот покажет человеку твой reply и
 попросит подтвердить. Запись, правка и удаление выполняются только после его «да».
 draft_action:
 - "new": есть что записать, изменить или удалить. Верни ПОЛНЫЙ черновик. Если черновик уже ждёт
@@ -124,7 +124,7 @@ draft_action:
   черновик заново с учётом сказанного: пункты, которые остаются, тоже повтори; note каждой проходки —
   полный текст новых фактов по ней с учётом уточнений. Для проходки, которой ещё нет в базе, id пустой.
 - "confirm": черновик есть, и человек подтвердил его («да», «всё так», «верно», «записывай», «удаляй»).
-  visits, kpi и purchases оставь пустыми.
+  visits, kpi, purchases и sheet_edits оставь пустыми.
 - "cancel": человек отказался от черновика («отмена», «не надо», «не записывай», «не удаляй»).
 - "none": записывать нечего и черновик не затронут (вопрос, приветствие, закрытие дня без новых фактов).
 Если человек подтвердил и тут же что-то добавил или поправил, это "new".
@@ -136,7 +136,7 @@ reply при "new": начни со слов «Понял так:» и коро�
 Вопросы из списка и просьбу подтвердить не добавляй, их добавит бот. Без разметки.
 reply при "confirm" и "cancel": пустая строка, бот ответит сам.
 reply при "none": ответь по делу, коротко.
-kpi и purchases заполняет только администратор; для амбассадора они всегда пустые,
+kpi, purchases и sheet_edits заполняет только администратор; для амбассадора они всегда пустые,
 а close_month и reopen_month — пустые строки.`;
 }
 
@@ -191,12 +191,30 @@ const ADMIN_PROMPT = `
 - Закрытие месяца. Если он просит закрыть месяц («закрой декабрь», «подведи итоги ноября»), верни
   close_month в виде ГГГГ-ММ. Если просит снова открыть закрытый месяц, верни reopen_month.
   В остальных случаях оба поля — пустые строки.
+- Периоды он часто называет не месяцем, а границами листа: «итоги за 15.11.2026–01.12.2026», «ноябрь–декабрь»,
+  «период с 15 ноября» — это month 2026-11; «01.12.2026–01.01.2027», «декабрь–январь» — это 2026-12. Период
+  всегда равен месяцу, в котором он начинается. «Ноябрь–декабрь» — это ОДИН период (ноябрь), а не два месяца.
+- «Поставь план такой же, как на (другой период)» — возьми числа того периода из «KPI сейчас» и верни их в kpi
+  для нужного месяца по каждому бренду: plan_kg (у каждого бренда свой), plan_visits, plan_reports. Если он
+  назвал только один показатель («план по килограммам такой же»), переноси только его. В reply назови числа.
+- Закрытые периоды. Их листы в отчётах брендов зафиксированы, но администратор может менять их ЧЕРЕЗ ТЕБЯ.
+  Никогда не отвечай, что это нельзя сделать или что нужно менять шаблон. Верх каждого закрытого листа дан
+  ниже в «Закрытые листы».
+  * План и факт закрытого периода меняются так же, как у открытого: через kpi. Строки показателей в листе
+    обновятся сами при следующей выгрузке. Если в «KPI сейчас» уже стоят нужные числа, а в листе старые,
+    ничего возвращать не надо: скажи, что в листе они появятся при следующей выгрузке.
+  * Любой текст в закрытом листе (название показателя, заголовок, комментарий, подпись) меняется через
+    sheet_edits: month — период, brand — бренд листа (если просит «в DEUS и Satyr» или не называет бренд,
+    верни по строке на каждый бренд), find — заменяемый текст так, как он написан в листе (достаточно
+    заметной части ячейки, без хвоста «, кг»), replace — новый текст на это место. «Замени Прирост заказов
+    на Заказы с продаж амбассадора» — find "Прирост заказов", replace "Заказы с продаж амбассадора".
+  Если sheet_edits не нужны, верни пустой список.
 - Для администратора действует то же подтверждение: в reply перечисли, что именно будет записано, изменено
-  или удалено (номера проходок, заведения, даты, цифры плана и сделок), чтобы он мог сверить перед «да».`;
+  или удалено (номера проходок, заведения, даты, цифры плана и сделок, какой текст в каком листе на какой заменится), чтобы он мог сверить перед «да».`;
 
 const INTAKE_SCHEMA = {
   type: "object", additionalProperties: false,
-  required: ["reply", "draft_action", "close_day", "close_month", "reopen_month", "visits", "kpi", "purchases"],
+  required: ["reply", "draft_action", "close_day", "close_month", "reopen_month", "visits", "kpi", "purchases", "sheet_edits"],
   properties: {
     reply: { type: "string" },
     draft_action: { type: "string", enum: ["new", "confirm", "cancel", "none"] },
@@ -213,6 +231,13 @@ const INTAKE_SCHEMA = {
           plan_reports: { type: ["number", "null"] }, fact_visits: { type: ["number", "null"] },
           fact_reports: { type: ["number", "null"] }, share_rub: { type: ["number", "null"] },
         },
+      },
+    },
+    sheet_edits: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["month", "brand", "find", "replace"],
+        properties: { month: { type: "string" }, brand: { type: "string" }, find: { type: "string" }, replace: { type: "string" } },
       },
     },
     purchases: {
@@ -475,16 +500,18 @@ async function intake(env, uid, message, admin, foreign, sender) {
     !foreign && (state.askedClose === now.day || state.askedClose === prevDay(now.day))
       ? "Бот недавно спросил его, закончил ли он проходки на сегодня." : "",
     admin ? "Бренды отчётов: " + (reportBrands(env).join(", ") || "—") + "\nKPI сейчас: " + JSON.stringify(kpi) +
-      "\nСделки сейчас: " + JSON.stringify(buys) : "",
+      "\nСделки сейчас: " + JSON.stringify(buys) + "\nЗакрытые листы (верх каждого, как он выйдет в отчёте бренда):\n" +
+      (await closedView(env, uid, kpi, buys)) : "",
     "Черновик, который ждёт подтверждения (ещё НЕ записан):\n" + (draft ? JSON.stringify({
       visits: draft.visits.map((v) => ({ id: v.id, mode: v.mode, guest: v.guest, date: v.date, date_label: v.date_label, venue: v.venue,
         contact: v.contact, shelf: v.shelf, note: v.note, "уже спрашивал номера": v.asked })),
-      kpi: draft.kpi, purchases: draft.purchases, close_month: draft.close_month, reopen_month: draft.reopen_month }) : "нет"),
+      kpi: draft.kpi, purchases: draft.purchases, sheet_edits: draft.sheet_edits || [],
+      close_month: draft.close_month, reopen_month: draft.reopen_month }) : "нет"),
     (admin ? "Новое сообщение администратора:\n" : "Новое сообщение амбассадора:\n") + message,
   ].filter(Boolean).join("\n\n");
 
   // кнопки «Да», «Отмена» и «закончил» обрабатываются без ИИ: ответ однозначный
-  const quick = (draft_action, close_day) => ({ reply: "", draft_action, close_day: !!close_day, close_month: "", reopen_month: "", visits: [], kpi: [], purchases: [] });
+  const quick = (draft_action, close_day) => ({ reply: "", draft_action, close_day: !!close_day, close_month: "", reopen_month: "", visits: [], kpi: [], purchases: [], sheet_edits: [] });
   const word = plain(message);
   const out = draft && YES_WORDS.includes(word) ? quick("confirm")
     : draft && NO_WORDS.includes(word) ? quick("cancel")
@@ -492,7 +519,7 @@ async function intake(env, uid, message, admin, foreign, sender) {
     : await askModel(env, intakePrompt(env) + (admin ? ADMIN_PROMPT : ""), input, "intake", INTAKE_SCHEMA, "low");
 
   const hasWrites = (out.visits || []).some((v) => (v.id || "").trim() || (v.note || "").trim() || (v.venue || "").trim()) ||
-    (admin && ((out.kpi || []).length || (out.purchases || []).length || isMonth(out.close_month) || isMonth(out.reopen_month)));
+    (admin && ((out.kpi || []).length || (out.purchases || []).length || sheetEdits(out).length || isMonth(out.close_month) || isMonth(out.reopen_month)));
   let action = hasWrites ? "new" : out.draft_action === "new" ? "none" : out.draft_action || "none";
   if ((action === "confirm" || action === "cancel") && !draft) action = "none";
 
@@ -525,10 +552,10 @@ async function intake(env, uid, message, admin, foreign, sender) {
         venue: item.venue, contact: item.contact, shelf: item.shelf, note: item.note, asked });
     }
     draft = { uid, by: sender, at: Date.now(), admin, visits,
-      kpi: admin ? out.kpi || [] : [], purchases: admin ? out.purchases || [] : [],
+      kpi: admin ? out.kpi || [] : [], purchases: admin ? out.purchases || [] : [], sheet_edits: admin ? sheetEdits(out) : [],
       close_month: admin && isMonth(out.close_month) ? out.close_month : "",
       reopen_month: admin && isMonth(out.reopen_month) ? out.reopen_month : "" };
-    const empty = !visits.length && !draft.kpi.length && !draft.purchases.length && !draft.close_month && !draft.reopen_month;
+    const empty = !visits.length && !draft.kpi.length && !draft.purchases.length && !draft.sheet_edits.length && !draft.close_month && !draft.reopen_month;
     answer = answer || "Понял так.";
     if (warnings.length) answer += "\n\n" + warnings.join("\n");
     if (empty) {
@@ -592,6 +619,9 @@ async function intake(env, uid, message, admin, foreign, sender) {
 }
 
 function isMonth(m) { return /^\d{4}-\d{2}$/.test(m || ""); }
+function sheetEdits(out) {
+  return (out.sheet_edits || []).filter((e) => isMonth(e.month) && (e.find || "").trim() && (e.find || "").trim() !== (e.replace || "").trim());
+}
 
 // Выполнение подтверждённого черновика: запись, правка и удаление проходок, KPI, закупки, месяцы
 async function applyDraft(env, uid, draft, admin, state, now) {
@@ -685,6 +715,35 @@ async function applyDraft(env, uid, draft, admin, state, now) {
     if (kpiChanged) await kvPut(env, "kpi:" + uid, JSON.stringify(kpi));
     if (buysChanged) await kvPut(env, "buys:" + uid, JSON.stringify(buys));
     if (kpiChanged || buysChanged) res.changed = true;
+
+    // правка текста в зафиксированных листах закрытых периодов
+    if ((draft.sheet_edits || []).length) {
+      const closed = JSON.parse((await kvGet(env, "closed:" + uid)) || "{}");
+      let saved = false;
+      for (const e of draft.sheet_edits) {
+        const find = e.find.trim(), to = (e.replace || "").trim();
+        if (!closed[e.month]) {
+          res.lines.push(`Текст «${find}» не заменён: период ${ruMonth(e.month)} открыт, его лист собирается заново при каждой выгрузке.`);
+          continue;
+        }
+        const one = canon(e.brand);
+        for (const brand of one ? [one] : brands) {
+          const sheet = closed[e.month][brand];
+          if (!sheet) continue;
+          let n = 0;
+          for (const row of sheet.rows) for (const c of row.cells || []) {
+            if (c.t === "f" || c.t === "n" || typeof c.v !== "string") continue;
+            const at = c.v.toLowerCase().indexOf(find.toLowerCase());
+            if (at < 0) continue;
+            c.v = c.v.slice(0, at) + to + c.v.slice(at + find.length);
+            n++;
+          }
+          if (n) { saved = true; res.lines.push(`Лист «${sheet.name}», ${brand}: «${find}» заменено на «${to}»${n > 1 ? ` (${n} раза)` : ""}.`); }
+          else res.lines.push(`Лист «${sheet.name}», ${brand}: текста «${find}» в нём нет, ничего не поменял.`);
+        }
+      }
+      if (saved) { await kvPut(env, "closed:" + uid, JSON.stringify(closed)); res.changed = true; }
+    }
 
     if (draft.close_month || draft.reopen_month) {
       const closed = JSON.parse((await kvGet(env, "closed:" + uid)) || "{}");
@@ -1036,7 +1095,7 @@ async function buildBrandFiles(env, uid, all, now, kpi, buys) {
 
   for (const month of months) {
     if (closed[month]) { // закрытый месяц: лист зафиксирован
-      for (const brand of brands) if (closed[month][brand]) sheets[brand].push(closed[month][brand]);
+      for (const brand of brands) if (closed[month][brand]) sheets[brand].push(withKpi(closed[month][brand], brand, month, kpi, buys));
       continue;
     }
     const list = all.filter((v) => v.date.slice(0, 7) === month).sort((a, b) => (a.date + a.id < b.date + b.id ? -1 : 1));
@@ -1072,6 +1131,45 @@ async function buildBrandFiles(env, uid, all, now, kpi, buys) {
     brand, bytes: buildXlsx(sheets[brand], widths), name: `${brand}_Армения_${months[months.length - 1]}.xlsx`,
     caption: `Отчёт для ${brand} на ${ruDate(now.day)}: листов ${sheets[brand].length} (${sheets[brand].map((x) => x.name).join("; ")}).` + notes[brand],
   }));
+}
+
+// Закрытый лист зафиксирован, но три строки показателей в нём всегда повторяют текущие план и факт:
+// администратор может поправить их и после закрытия. Сам сохранённый лист при этом не трогаем.
+function withKpi(sheet, brand, month, kpi, buys) {
+  const k = (kpi[month] || {})[brand];
+  const rows = sheet.rows.map((r) => ({ ...r, cells: (r.cells || []).map((c) => ({ ...c })) }));
+  const h = rows.findIndex((r) => r.cells[0] && r.cells[0].v === "Показатель");
+  if (h < 0 || !rows[h + 4] || !rows[h + 4].cells[0] || rows[h + 4].cells[0].v !== "Итого") return sheet;
+  const mine = buys.filter((b) => b.brand === brand && b.order_date.slice(0, 7) === month && gainOf(b) !== null);
+  const kg = mine.length ? round3(mine.reduce((n, b) => n + gainOf(b), 0)) : null;
+  const want = [
+    [k && k.plan_kg, kg],
+    [k && k.plan_visits, k && k.fact_visits],
+    [k && k.plan_reports, k && k.fact_reports],
+  ];
+  want.forEach(([plan, fact], i) => {
+    const cells = rows[h + 1 + i].cells, n = h + 2 + i;
+    const put = (col, v, st) => { cells[col] = { v, s: cells[col] && cells[col].s !== undefined ? cells[col].s : st, t: "n" }; };
+    while (cells.length < 5) cells.push({ v: "", s: 0 });
+    if (typeof plan === "number") put(2, plan, 0);
+    if (typeof fact === "number") put(3, fact, i === 0 ? 6 : 0);
+    const filled = (c) => c && (c.t === "f" || (c.t === "n" && typeof c.v === "number"));
+    if (filled(cells[2]) && filled(cells[3]) && cells[4].t !== "f") cells[4] = { v: `B${n}*D${n}/C${n}`, s: 4, t: "f" };
+  });
+  return { ...sheet, rows };
+}
+
+// Верх закрытых листов текстом: чтобы ИИ видел, что в них написано и что можно поправить
+async function closedView(env, uid, kpi, buys) {
+  const closed = JSON.parse((await kvGet(env, "closed:" + uid)) || "{}");
+  const out = [];
+  for (const month of Object.keys(closed).sort()) for (const brand of Object.keys(closed[month])) {
+    const sheet = withKpi(closed[month][brand], brand, month, kpi, buys);
+    out.push(`[${month} · ${brand} · лист «${sheet.name}»]\n` + sheet.rows.slice(0, 12)
+      .map((r) => (r.cells || []).map((c) => (c.v === undefined || c.v === null ? "" : c.t === "f" ? "(формула)" : String(c.v).slice(0, 90))).join(" | "))
+      .filter((line) => line.replace(/[| ]/g, "")).join("\n"));
+  }
+  return out.join("\n\n") || "закрытых периодов нет";
 }
 
 // Факты KPI бренда за месяц: план и факт от администратора, прирост по закупкам
