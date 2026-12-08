@@ -5,7 +5,7 @@
 
 import { SEED_VISITS } from "./seed.js";
 
-const CODE_VERSION = "2.4 · 6";
+const CODE_VERSION = "2.4 · 7";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -339,7 +339,7 @@ async function handleUpdate(update, env) {
   }
   if (text === "/report") {
     const state = await getState(env, target);
-    state.needReport = true; state.tries = 0; state.open = false;
+    state.needReport = true; state.tries = 0; state.open = false; state.reportBy = uid;
     await putState(env, target, state);
     return void await send(env, chatId, "Собираю отчёты, пришлю файлами через пару минут.");
   }
@@ -540,13 +540,14 @@ async function tick(env, uid, state, now) {
   if (state.needReport) {
     state.needReport = false; state.tries = (state.tries || 0) + 1;
     await putState(env, uid, state);
+    const chats = [...new Set([uid, ...ids(env.REPORT_IDS), ...(state.reportBy ? [state.reportBy] : [])])];
     try {
-      await buildAndSendReport(env, uid, now);
+      await buildAndSendReport(env, uid, now, chats);
     } catch (err) {
       console.error("report error", err && err.stack ? err.stack : err);
       const fresh = await getState(env, uid);
       if (fresh.tries < 3) { fresh.needReport = true; await putState(env, uid, fresh); }
-      else await send(env, uid, "Отчёт собрать не получилось: " + shortError(err) + "\nПопробуй позже командой /report.");
+      else for (const chat of chats) await send(env, chat, "Отчёт собрать не получилось: " + shortError(err) + "\nПовторить позже: /report");
     }
     return;
   }
@@ -570,9 +571,15 @@ async function tick(env, uid, state, now) {
 
 // ---------- Отчёт ----------
 
-async function buildAndSendReport(env, uid, now) {
+async function buildAndSendReport(env, uid, now, chats) {
   const all = await loadVisits(env, uid);
-  if (!all.length) return void await send(env, uid, "Проходок пока нет, отчёт собирать не из чего.");
+  if (!all.length) {
+    for (const chat of chats) await send(env, chat, "Проходок в базе нет (не записаны или все удалены), поэтому отчёты не собраны.");
+    const st = await getState(env, uid);
+    st.stale = false;
+    await putState(env, uid, st);
+    return;
+  }
 
   const input = "Сегодня " + now.day + ". Проходки:\n\n" + all.map((v) =>
     `[${v.id}]${v.dirty || !v.text ? " ПЕРЕПИСАТЬ" : ""}${v.guest ? " (контакт с гостями на смене, в число проходок не входит)" : ""}\n${v.venue} · ${v.date_label || v.date} · ${v.contact || "—"}\n` +
@@ -597,7 +604,6 @@ async function buildAndSendReport(env, uid, now) {
   await kvPut(env, "report:" + uid, JSON.stringify({ at: now.day + " " + now.time, title: out.title }));
 
   const name = (env.REPORT_FILE_PREFIX || "Gleb_Armenia") + "_" + now.day.slice(8) + "-" + now.day.slice(5, 7) + ".html";
-  const chats = [...new Set([uid, ...ids(env.REPORT_IDS)])];
   await sendFile(env, chats, new Blob([html], { type: "text/html" }), name,
     `Внутренний отчёт обновлён: ${countLabel(all)}, заведений ${new Set(all.map((v) => v.venue)).size}.`);
 
@@ -610,7 +616,7 @@ async function buildAndSendReport(env, uid, now) {
     await sendBrandReports(env, all, now, chats, kpi, buys);
   } catch (err) {
     console.error("brand report error", err && err.stack ? err.stack : err);
-    await send(env, uid, "Таблицы для брендов собрать не получилось: " + shortError(err) + "\nВнутренний отчёт отправлен. Повторить: /report");
+    for (const chat of chats) await send(env, chat, "Таблицы для брендов собрать не получилось: " + shortError(err) + "\nВнутренний отчёт отправлен. Повторить: /report");
   }
 }
 
