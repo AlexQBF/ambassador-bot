@@ -23,11 +23,12 @@ enabled = true
 [vars]
 ALLOWED_IDS = "7317844900"            # кто может наговаривать отчёты: номера Telegram через запятую (/id)
 ADMIN_IDS = "171859933,290491613"              # администраторы: правят любые проходки, вносят KPI и закупки
-AMBASSADOR_ID = ""          # номер амбассадора, с чьими данными работают администраторы; пусто — каждый со своими (для проверки)
+AMBASSADOR_ID = ""          # номер амбассадора для администраторов; пусто — берётся единственный не-администратор из ALLOWED_IDS
 REPORT_IDS = "171859933,290491613"             # кому ещё присылать готовые отчёты (должны один раз написать боту)
 OPENAI_MODEL = "gpt-6.2-sol"
 AMBASSADOR_NAME = "Глеб"
 AMBASSADOR_NAME_DAT = "Глебу"
+REPORT_TITLE = "Проходки Глеба"   # постоянный заголовок внутреннего отчёта; пусто — заголовок придумывает ИИ
 REPORT_FILE_PREFIX = "Gleb_Armenia"
 REPORT_BRANDS = "DEUS, Satyr"  # по каждому бренду отдельная таблица xlsx
 BRANDS = "DEUS, Satyr, BlackBurn, Darkside, Starline, Must Have, Sarma, Serbetli, Trofimoff's, Palitra, Hell, Kraken, Spectrum, Хулиган, Original Virginia, Macbellzy, Dogma, Jent, Bonche, Bliss, Mazaya, Apocalypse, Nakhla"

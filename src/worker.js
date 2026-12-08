@@ -1,11 +1,11 @@
 // Бот амбассадора Vektor Sigma
-// Голосовое сообщение или текст -> проходка в базе -> уточняющие вопросы -> в конце дня HTML-отчёт
+// Голосовое или текст -> проходка в базе -> уточняющие вопросы -> в конце дня HTML-отчёт
 // для владельцев и таблицы xlsx для брендов
 // Telegram -> воркер Cloudflare -> Whisper (Workers AI) -> OpenAI; данные в D1
 
 import { SEED_VISITS } from "./seed.js";
 
-const CODE_VERSION = "2.3 · 5";
+const CODE_VERSION = "2.4 · 6";
 
 const KPI_WEIGHTS = { kg: 0.55, visits: 0.3, reports: 0.15 }; // веса из отчётов брендам
 const BONUS_RATE = 0.05; // бонус Вектор Сигма: доля от прироста заказов в деньгах
@@ -49,6 +49,16 @@ ${env.BRANDS ? "Бренды, которые встречаются: " + env.BRA
      всех проходок по дате, заведению и человеку и укажи её id. Если подходят несколько или ни одна,
      не записывай, а спроси в reply, какую встречу он имеет в виду (visits оставь пустым).
    - Повторный визит в заведение, где он уже был, в другой день: это новая проходка, а не дополнение.
+   - Названия и имена после расшифровки голоса бывают искажены до неузнаваемости: «Хука Плей Сириус»,
+     «Huka Play Series», «Huka Place Sirius» — это Hookahplace Sirius; вместо имени может стоять похожее
+     слово или местоимение («они» вместо «Ани»). Сопоставляй по звучанию с известными заведениями,
+     с проходками в работе и с именами в них. Если подходит ровно одна проходка, бери её без переспроса
+     и в reply назови заведение, как понял. Переспрашивай, только если кандидатов несколько или ни одного.
+   - Смотри «Последние сообщения этого диалога». Если раньше он сообщил факты, а ты их не записал
+     (не нашёл проходку и переспросил), и теперь стало ясно, к какой проходке они относятся, запиши
+     эти факты сейчас в note вместе с новыми. Ничего из сказанного им не должно потеряться.
+   - Если он спрашивает, записано ли что-то, проверь по «Уже записано» и ответь по факту; если не записано
+     и факт есть в прошлых сообщениях диалога, запиши его сейчас.
 2. В note запиши все новые факты из сообщения по этой проходке связным текстом: кто, что показал,
    какие вкусы, что сказали, полка, чем закончилось, о чём договорились, цифры, даты, номера заказов.
    Ничего не выбрасывай и не сокращай по смыслу, ничего не додумывай. Убери только слова-паразиты и повторы.
@@ -89,7 +99,8 @@ ${QUESTIONS}
   смене амбассадора (он работает в заведении и дал гостям попробовать). Такие контакты записываются,
   но в план проходок не засчитываются. Обычный визит — false. Для существующей проходки повтори её
   текущее значение, если сообщение его не меняет.
-- shelf: одной строкой состав и размер полки, если он её описал (бренды, сколько банок и вкусов), иначе пусто.
+- shelf: одной строкой состав и размер полки, если он её описал (какие бренды стоят, сколько банок и вкусов).
+  Одна упомянутая банка или один вкус — это не описание полки: тогда пусто.
 - Для существующей проходки поля venue, date, date_label, contact, shelf оставляй пустыми,
   если сообщение их не меняет.
 - Явную ошибку распознавания в названии исправляй, только если уверен; иначе оставь как есть и поставь (?).
@@ -113,7 +124,7 @@ function reportPrompt(env) {
 - title: заголовок отчёта, 3–6 слов, по сути периода (например «Первые проходки Глеба»).
 - subtitle: одна строка: главный вывод или вопрос, на который отвечает отчёт.
 - lead: executive summary одним абзацем: сколько проходок и за какие даты (контакты с гостями на смене
-  считай отдельно: «N внешних проходок и M контактов с гостями»), что самое важное произошло
+  считай отдельно: «N внешних проходок и M контактов с гостями»; если контактов с гостями нет, не упоминай их), что самое важное произошло
   в последние дни, по каким заведениям и брендам есть движение. Только цифры и факты из проходок.
 - paragraphs: 2–4 абзаца выводов: что получается, что мешает заказам, какие сигналы по каждому бренду,
   где следующий шаг понятен, а где нет.
@@ -121,7 +132,8 @@ function reportPrompt(env) {
   руководителей, а не жёсткие задачи. title — «Заведение — действие.», text — что именно выяснить или сделать.
 - visits: для каждой проходки с пометкой ПЕРЕПИСАТЬ верни id и text: один связный абзац для раздела
   «По заведениям» по всем её заметкам. Сохрани все факты, имена, вкусы, цифры и договорённости,
-  убери повторы. Для остальных проходок ничего не возвращай.
+  убери повторы. Не начинай абзац с даты, названия заведения и слов «Глеб зашёл/посетил»: дата, заведение
+  и собеседник уже стоят в строке над абзацем. Сразу к сути. Для остальных проходок ничего не возвращай.
 
 Правила: только факты из проходок, ничего не додумывай. Если данные противоречат друг другу или дата
 неточная, напиши «требует сверки». Деловой русский язык, короткие предложения, без разметки и без воды.`;
@@ -253,7 +265,7 @@ export default {
           BOT_TOKEN: !!env.BOT_TOKEN, OPENAI_KEY: !!env.OPENAI_KEY,
           WEBHOOK_SECRET: !!env.WEBHOOK_SECRET,
           ALLOWED_IDS: ids(env.ALLOWED_IDS).length, ADMIN_IDS: ids(env.ADMIN_IDS).length,
-          AMBASSADOR_ID: !!String(env.AMBASSADOR_ID || "").trim(), REPORT_IDS: ids(env.REPORT_IDS).length,
+          AMBASSADOR_ID: !!String(env.AMBASSADOR_ID || "").trim(), ambassador_found: !!ambassadorId(env), REPORT_IDS: ids(env.REPORT_IDS).length,
           AI: !!env.AI, DB: db,
         });
       }
@@ -306,10 +318,10 @@ async function handleUpdate(update, env) {
     return void await send(env, chatId, "Доступа к боту нет. Ваш номер: " + uid);
   }
   // администратор работает с данными амбассадора; без AMBASSADOR_ID — со своими (для проверки)
-  const target = admin && String(env.AMBASSADOR_ID || "").trim() ? String(env.AMBASSADOR_ID).trim() : uid;
+  const target = admin && ambassadorId(env) ? ambassadorId(env) : uid;
   if (admin && (text === "/start" || text === "/help")) {
     return void await send(env, chatId,
-      "Вы администратор" + (target !== uid ? " и работаете с проходками амбассадора." : ". AMBASSADOR_ID не задан, поэтому данные у вас свои, отдельные.") + "\n\n" +
+      "Вы администратор" + (target !== uid ? " и работаете с проходками амбассадора." : ". Амбассадор не определён (в ALLOWED_IDS не один человек и AMBASSADOR_ID пустой), поэтому данные у вас свои, отдельные.") + "\n\n" +
       "Что можно написать или наговорить:\n" +
       "— правку любой проходки, в том числе старой: «в Cali 3 декабря говорил не с Мосо, а с Нареком», «удали проходку в Ghost от 22 ноября»;\n" +
       "— план и факт KPI: «DEUS, декабрь: план прироста 8,8 кг, 30 проходок, 4 недельных отчёта, доля 30000 ₽», «сдано недельных отчётов 2»;\n" +
@@ -333,7 +345,7 @@ async function handleUpdate(update, env) {
   }
   if (text === "/reset") {
     if (!admin) return void await send(env, chatId, "Команда недоступна.");
-    if (target !== uid) return void await send(env, chatId, "Вы работаете с данными амбассадора, их командой стереть нельзя. Для проверки на своих данных уберите AMBASSADOR_ID.");
+    if (target !== uid) return void await send(env, chatId, "Вы работаете с данными амбассадора, их командой стереть нельзя. Удалить проходки можно словами: «удали все проходки за 8 декабря».");
     await env.DB.batch([
       env.DB.prepare("DELETE FROM visits WHERE uid = ?").bind(uid),
       env.DB.prepare("DELETE FROM kv WHERE k IN (?, ?, ?, ?, ?)").bind("state:" + uid, "seq:" + uid, "report:" + uid, "kpi:" + uid, "buys:" + uid),
@@ -352,12 +364,14 @@ async function handleUpdate(update, env) {
         return void await send(env, chatId, "Запись слишком большая (больше 20 МБ). Разбей на части.");
       }
       status = await send(env, chatId, "🎧 Расшифровываю…");
-      report = await transcribe(env, media.file_id);
+      const known = await loadVisits(env, target);
+      const names = [...new Set(known.flatMap((v) => [v.venue, (v.contact || "").split(",")[0].trim()]))].filter((x) => x && x.length < 40);
+      report = await transcribe(env, media.file_id, names.slice(-40).join(", "));
       if (!report) return void await send(env, chatId, "Не разобрал речь в записи. Попробуй ещё раз.");
     } else {
       await tg(env, "sendChatAction", { chat_id: chatId, action: "typing" });
     }
-    const answer = await intake(env, target, report, admin, target !== uid);
+    const answer = await intake(env, target, report, admin, target !== uid, uid);
     await send(env, chatId, answer, msg.message_id);
     if (media) await sendTranscript(env, chatId, report);
   } catch (err) {
@@ -371,8 +385,9 @@ async function handleUpdate(update, env) {
 }
 
 // Разбор сообщения: какие проходки, что записать, что спросить
-async function intake(env, uid, message, admin, foreign) {
+async function intake(env, uid, message, admin, foreign, sender) {
   const now = localNow();
+  const hist = JSON.parse((await kvGet(env, "hist:" + sender)) || "[]").filter((h) => Date.now() - h.at < 3 * 3600000);
   const kpi = JSON.parse((await kvGet(env, "kpi:" + uid)) || "{}");
   const buys = JSON.parse((await kvGet(env, "buys:" + uid)) || "[]");
   const state = await getState(env, uid);
@@ -397,7 +412,8 @@ async function intake(env, uid, message, admin, foreign) {
         `Полка: ${v.shelf || "—"}\nУже записано:\n${notesList(v) || "—"}\n` +
         `Уже спрашивал номера: ${(v.asked || []).join(", ") || "нет"}`).join("\n\n") || "нет"),
     foreign ? "" : "Прошлое сообщение затронуло: " + ((state.focus || []).join(", ") || "—"),
-    foreign ? "" : "Твоё прошлое сообщение ему: " + (state.lastBot || "—"),
+    "Последние сообщения этого диалога (от старых к новым):\n" +
+      (hist.map((h) => (h.r === "u" ? "Он: " : "Ты: ") + h.t).join("\n") || "—"),
     !foreign && (state.askedClose === now.day || state.askedClose === prevDay(now.day))
       ? "Бот недавно спросил его, закончил ли он проходки на сегодня." : "",
     admin ? "Бренды отчётов: " + (reportBrands(env).join(", ") || "—") + "\nKPI сейчас: " + JSON.stringify(kpi) +
@@ -491,6 +507,7 @@ async function intake(env, uid, message, admin, foreign) {
   if (changed) state.stale = true;
   if (foreign) { // администратор не трогает ход дня амбассадора
     if (changed) { await putState(env, uid, state); answer += "\n\nЧтобы отчёты обновились сейчас, отправьте /report."; }
+    await saveHist(env, sender, hist, message, answer);
     return answer;
   }
   if (touched.length) {
@@ -508,7 +525,13 @@ async function intake(env, uid, message, admin, foreign) {
   }
   state.lastBot = answer.slice(0, 1500);
   await putState(env, uid, state);
+  await saveHist(env, sender, hist, message, answer);
   return answer;
+}
+
+async function saveHist(env, sender, hist, message, answer) {
+  hist.push({ r: "u", t: message.slice(0, 1500), at: Date.now() }, { r: "b", t: answer.slice(0, 1500), at: Date.now() });
+  await kvPut(env, "hist:" + sender, JSON.stringify(hist.slice(-8)));
 }
 
 // ---------- Расписание ----------
@@ -532,6 +555,9 @@ async function tick(env, uid, state, now) {
     state.askedClose = now.day;
     state.lastBot = "Проходки на сегодня закончил? Если да, напиши «да», и я соберу отчёт. Если есть что добавить, наговори.";
     await putState(env, uid, state);
+    const hist = JSON.parse((await kvGet(env, "hist:" + uid)) || "[]");
+    hist.push({ r: "b", t: state.lastBot, at: Date.now() });
+    await kvPut(env, "hist:" + uid, JSON.stringify(hist.slice(-8)));
     await send(env, uid, state.lastBot);
     return;
   }
@@ -818,14 +844,14 @@ function renderReport(env, r, all, now, buys) {
       `</article>`;
   }).join("");
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:4vw;background:#faf8f3;color:#243833;font:17px/1.6 system-ui}h1,h2,h3{line-height:1.15}h1{font: bold clamp(38px,6vw,67px)/1.05 Georgia;margin:.35em 0}h2{border-top:2px solid #276554;padding-top:22px;margin-top:45px}h3{margin-bottom:5px}p{margin:.5em 0 1em}small{color:#536a62}nav a{display:inline-block;margin:5px 16px 5px 0;color:#186247}article{padding:10px 0;border-bottom:1px solid #d5dad3}aside{background:#e2eee6;padding:20px;border-radius:6px}li{margin:10px 0}table{border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #d5dad3}</style></head><body>` +
-    `<header><small>Вектор Сигма · Армения · ${esc(ruDateLong(now.day))}</small><h1>${esc(r.title)}</h1><p>${esc(r.subtitle)}</p></header>` +
+    `<header><small>Вектор Сигма · Армения · ${esc(ruDateLong(now.day))}</small><h1>${esc(env.REPORT_TITLE || r.title)}</h1><p>${esc(r.subtitle)}</p></header>` +
     `<nav><a href="#summary">Краткие выводы</a><a href="#tasks">Задачи</a><a href="#venues">По заведениям</a></nav>` +
     `<h2 id="summary">Executive summary</h2><aside>${esc(r.lead)}</aside>` +
     (r.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("") +
     `<h2 id="tasks">Что поручить ${esc(dat)}</h2><ol>` +
     (r.tasks || []).map((t) => `<li><b>${esc(t.title)}</b> ${esc(t.text)}</li>`).join("") + `</ol>` +
     orders + `<h2 id="venues">По заведениям</h2>${venues}` +
-    `<p><small>Источники: голосовые и текстовые отчёты амбассадора в боте, проходки до AM26-020 — из отчёта от 7 декабря 2026. Обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану.</small></p></body></html>`;
+    `<p><small>Источники: голосовые и текстовые отчёты амбассадора в боте${all.some((v) => !v.created_day) ? ", проходки до AM26-020 — из отчёта от 7 декабря 2026" : ""}. Обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану.</small></p></body></html>`;
 }
 
 // ---------- OpenAI ----------
@@ -870,14 +896,14 @@ function outputText(data) {
 
 // ---------- Расшифровка: Whisper на Workers AI ----------
 
-async function transcribe(env, fileId) {
+async function transcribe(env, fileId, names) {
   const info = await tg(env, "getFile", { file_id: fileId });
   if (!info.ok || !info.result.file_path) throw new Error("Telegram не отдал файл");
   const res = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${info.result.file_path}`);
   if (!res.ok) throw new Error("не скачался файл из Telegram (" + res.status + ")");
   const bytes = new Uint8Array(await res.arrayBuffer());
   const input = { audio: toBase64(bytes), language: "ru", vad_filter: true };
-  const hint = env.WHISPER_HINT || env.BRANDS;
+  const hint = [names, env.WHISPER_HINT || env.BRANDS].filter(Boolean).join(", ").slice(0, 700);
   if (hint) input.initial_prompt = hint;
   const out = await env.AI.run(WHISPER_MODEL, input);
   return String((out && out.text) || "").trim();
@@ -1046,6 +1072,15 @@ function ruDateLong(day) {
 function countLabel(list) {
   const guests = list.filter((v) => v.guest).length;
   return `внешних проходок ${list.length - guests}` + (guests ? `, контактов с гостями ${guests}` : "");
+}
+// С чьими данными работают администраторы: AMBASSADOR_ID, а если он пуст —
+// единственный человек из ALLOWED_IDS, который не администратор
+function ambassadorId(env) {
+  const set = String(env.AMBASSADOR_ID || "").trim();
+  if (set) return set;
+  const admins = ids(env.ADMIN_IDS);
+  const rest = ids(env.ALLOWED_IDS).filter((x) => !admins.includes(x));
+  return rest.length === 1 ? rest[0] : "";
 }
 function reportBrands(env) { return String(env.REPORT_BRANDS || "").split(",").map((b) => b.trim()).filter(Boolean); }
 function round3(n) { return Math.round(n * 1000) / 1000; }
