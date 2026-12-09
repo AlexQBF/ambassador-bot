@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "4.2 · 27";
+const CODE_VERSION = "4.3 · 28";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -1578,9 +1578,11 @@ function renderReport(env, sum, all, now, kpi, buys) {
       `<div class="chips"><span class="chip">${esc(countLabel(list))}</span><span class="chip">последний раз ${esc(ruDate(list[0].date))}</span></div>` +
       `<div class="nav"><label class="btn" for="s-list">← Все заведения</label>${selDay ? `<label class="btn" for="s-d-${selDay}">К календарю</label>` : ""}</div></div>`;
   }).join("");
-  const njList = `<div class="card sx slist"><div class="kick">Заведения</div><h2>Выберите заведение</h2><ul class="dl">` +
+  // открытый список начинается с такой же кнопки на том же месте: повторное нажатие сворачивает его
+  const njList = `<div class="sx slist">${selDay ? `<div class="tools"><label class="btn wide open" for="s-d-${selDay}">Все заведения ▴</label></div>` : ""}` +
+    `<div class="card"><div class="kick">Выберите заведение</div><ul class="dl first">` +
     venues.map((name, i) => `<li><label for="s-p-${i}"><b>${esc(name)}</b> · ${esc(countLabel(sorted.filter((v) => v.venue === name)))}</label></li>`).join("") +
-    `</ul>${selDay ? `<div class="nav"><label class="btn" for="s-d-${selDay}">← К календарю</label></div>` : ""}</div>`;
+    `</ul></div></div>`;
   const njVisits = sorted.map((v) =>
     `<div class="v sx sd-${v.date} sw-${weekOf(v.date)} sp-${vIdx[v.venue]}"><div class="t"><label class="vn" for="s-p-${vIdx[v.venue]}">${esc(v.venue)}</label>` +
     `${v.guest ? `<span class="tag g">контакт с гостями</span>` : ""}</div>` +
@@ -1620,7 +1622,7 @@ function renderReport(env, sum, all, now, kpi, buys) {
     `.vn{border:0;background:none;font:inherit;font-weight:700;font-size:17px;color:#186247;cursor:pointer;padding:0;text-align:left}.tag{background:#f3e3a3;border-radius:4px;padding:0 6px;font-size:12px}.tag.g{background:#e6e3f3}` +
     `.v p{margin:8px 0 0}.dh{margin:22px 0 8px;color:#276554;font-weight:700}.empty{color:#5b7068;padding:10px 0}` +
     `.rx,.sx{display:none}.nj label{cursor:pointer;-webkit-tap-highlight-color:transparent}.nj .c,.nj .wkb{display:flex;align-items:center;justify-content:center;font-style:normal}.nj .c{min-height:36px}` +
-    `.nj .btn{display:inline-flex;align-items:center;justify-content:center;font-style:normal;min-width:40px}.btn.off{opacity:.35}.btn.wide{flex:1 1 100%;height:46px;justify-content:space-between;padding:0 14px;color:#276554;font-weight:600}` +
+    `.nj .btn{display:inline-flex;align-items:center;justify-content:center;font-style:normal;min-width:40px}.btn.off{opacity:.35}.btn.wide{flex:1 1 100%;height:46px;justify-content:space-between;padding:0 14px;color:#276554;font-weight:600}.btn.wide.open{border-color:#276554;box-shadow:0 0 0 3px rgba(39,101,84,.18)}.dl.first{margin-top:4px}.dl.first li:first-child{border-top:0}` +
     `.nj .tab{margin:0}.nj .vn{display:inline-block;padding:4px 0;text-decoration:underline}.nj .dl label{display:block;padding:12px 0}.nj .kpi{margin-top:6px}.nj .card .empty{margin:0}` +
     `@media(max-width:860px){.wrap{grid-template-columns:minmax(0,1fr);gap:16px}.side{position:static}.c{font-size:15px}}` +
     `@media(max-width:600px){body{padding:18px 14px 48px}h1{font-size:30px}` +
