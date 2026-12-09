@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "4.0 · 25";
+const CODE_VERSION = "4.1 · 26";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -1525,6 +1525,12 @@ function renderReport(env, sum, all, now, kpi, buys) {
     ...venues.map((v, i) => `#s-p-${i}:checked~.nj .sp-${i}`), `#s-list:checked~.nj .slist`].join(",") + `{display:block}`;
   const lit = [...dayList.map((d) => `#s-d-${d}:checked~.nj .c[for="s-d-${d}"]`), ...weekList.map((w) => `#s-w-${w}:checked~.nj .wkb[for="s-w-${w}"]`)].join(",") +
     `{background:#276554;color:#fff;border-color:#276554}`;
+  // пока открыт список заведений или история заведения, календарь убираем: иначе на телефоне
+  // нужный блок оказывается под календарём, за пределами экрана, и кажется, что кнопка не сработала
+  const picking = ["#s-list", ...venues.map((v, i) => "#s-p-" + i)];
+  const hideCal = picking.map((x) => `${x}:checked~.nj .side`).join(",") + `{display:none}` +
+    picking.map((x) => `${x}:checked~.nj .main`).join(",") + `{grid-column:1/-1}` +
+    `#s-list:checked~.nj .pick{display:none}`;
 
   const njKpi = kpiMonths.map((m, i) => {
     const arrow = (j, sign) => (kpiMonths[j] ? `<label class="btn" for="km-${kpiMonths[j]}">${sign}</label>` : `<i class="btn off">${sign}</i>`);
@@ -1570,20 +1576,20 @@ function renderReport(env, sum, all, now, kpi, buys) {
     const list = sorted.filter((v) => v.venue === name);
     return `<div class="card sx sp-${i}"><div class="kick">История заведения</div><h2>${esc(name)}</h2>` +
       `<div class="chips"><span class="chip">${esc(countLabel(list))}</span><span class="chip">последний раз ${esc(ruDate(list[0].date))}</span></div>` +
-      `<div class="nav"><label class="btn" for="s-list">← Все заведения</label>${selDay ? `<label class="btn" for="s-d-${selDay}">К последнему дню</label>` : ""}</div></div>`;
+      `<div class="nav"><label class="btn" for="s-list">← Все заведения</label>${selDay ? `<label class="btn" for="s-d-${selDay}">К календарю</label>` : ""}</div></div>`;
   }).join("");
   const njList = `<div class="card sx slist"><div class="kick">Заведения</div><h2>Выберите заведение</h2><ul class="dl">` +
     venues.map((name, i) => `<li><label for="s-p-${i}"><b>${esc(name)}</b> · ${esc(countLabel(sorted.filter((v) => v.venue === name)))}</label></li>`).join("") +
-    `</ul>${selDay ? `<div class="nav"><label class="btn" for="s-d-${selDay}">← К последнему дню</label></div>` : ""}</div>`;
+    `</ul>${selDay ? `<div class="nav"><label class="btn" for="s-d-${selDay}">← К календарю</label></div>` : ""}</div>`;
   const njVisits = sorted.map((v) =>
     `<div class="v sx sd-${v.date} sw-${weekOf(v.date)} sp-${vIdx[v.venue]}"><div class="t"><label class="vn" for="s-p-${vIdx[v.venue]}">${esc(v.venue)}</label>` +
     `${v.guest ? `<span class="tag g">контакт с гостями</span>` : ""}</div>` +
     `<small>${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}</small>` +
     `<p>${esc(v.text)}</p>${v.shelf ? `<p><small><b>Полка:</b> ${esc(v.shelf)}</small></p>` : ""}</div>`).join("");
-  const fallback = `<style>${show}${lit}</style>${radios}<div class="nj"><section class="kpi">${njKpi}</section>` +
-    `<div class="tools"><label class="btn wide" for="s-list">Все заведения ▾</label></div>` +
+  const fallback = `<style>${show}${lit}${hideCal}</style>${radios}<div class="nj"><section class="kpi">${njKpi}</section>` +
+    `<div class="tools pick"><label class="btn wide" for="s-list">Все заведения ▾</label></div>` +
     `<div class="wrap"><div class="side"><div class="cal">${njCal}<small class="leg">Число — итог одного дня. Кнопка в колонке «Нед.» — сводка всей недели. Обведён день, когда собран отчёт.</small></div></div>` +
-    `<div>${njDays}${njWeeks}${njVenues}${njList}${njVisits}</div></div>` +
+    `<div class="main">${njDays}${njWeeks}${njVenues}${njList}${njVisits}</div></div>` +
     `<small class="leg">Поиск по слову работает, когда отчёт открыт на компьютере.</small></div>`;
   const kpiStrip = `<section class="kpi" id="kpi"></section>`;
 
