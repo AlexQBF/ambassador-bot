@@ -29,7 +29,6 @@ OPENAI_MODEL = "gpt-6.2-sol"
 AMBASSADOR_NAME = "Глеб"
 AMBASSADOR_NAME_DAT = "Глебу"
 REPORT_TITLE = "Проходки Глеба"   # постоянный заголовок внутреннего отчёта; пусто — заголовок придумывает ИИ
-APP_URL = "https://ambassador-bot.khoroshilov-aleksey.workers.dev/app"
 REPORT_FILE_PREFIX = "Gleb_Armenia"
 REPORT_BRANDS = "DEUS, Satyr"  # по каждому бренду отдельная таблица xlsx
 BRANDS = "DEUS, Satyr, BlackBurn, Darkside, Starline, Must Have, Sarma, Serbetli, Trofimoff's, Palitra, Hell, Kraken, Spectrum, Хулиган, Original Virginia, Macbellzy, Dogma, Jent, Bonche, Bliss, Mazaya, Apocalypse, Nakhla"
