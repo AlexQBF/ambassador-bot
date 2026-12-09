@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "3.9 · 24";
+const CODE_VERSION = "4.0 · 25";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -1501,20 +1501,91 @@ function renderReport(env, sum, all, now, kpi, buys) {
     return `<div class="k"><small>${esc(c.t)}</small><b>${num(c.f)}${c.u}${pct === null ? "" : ` <span>из ${num(c.p)}${c.u}</span>`}</b>` +
       (pct === null ? `<em>план не задан</em>` : `<div class="bar"><i style="width:${pct}%"></i></div><em>${pct}%</em>`) + `</div>`;
   };
-  const kpiStrip = `<section class="kpi" id="kpi">` + kpiMonths.map((m) =>
-    `<h2>План и факт: ${esc(ruMonth(m))}</h2><div class="ks">${data.kpi[m].map(card).join("")}</div>${totalHtml(m)}`).join("") + `</section>`;
+  // Вид без скриптов. Просмотрщик Telegram на телефоне скрипты не выполняет, поэтому календарь, недели,
+  // вкладки и заведения здесь сделаны на переключателях (radio + label) и стилях: нажатие на подпись
+  // отмечает скрытый переключатель, а стили показывают нужный блок. Поиска по слову в этом виде нет.
+  const sumHtml = (x) => (!x ? `<p class="empty">Итог появится после следующей выгрузки.</p>` :
+    `${x.headline ? `<p class="lead">${esc(x.headline)}</p>` : ""}<ul>${(x.points || []).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>`);
+  const dayList = [...new Set(sorted.map((v) => v.date))];          // от нового к старому
+  const weekList = [...new Set(sorted.map((v) => weekOf(v.date)))];
+  const venues = [...new Set(sorted.map((v) => v.venue))].sort((x, y) => x.localeCompare(y, "ru"));
+  const vIdx = Object.fromEntries(venues.map((v, i) => [v, i]));
+  const firstMonth = dayList.length ? dayList[dayList.length - 1].slice(0, 7) : now.day.slice(0, 7);
+  const lastMonth = [now.day.slice(0, 7), dayList[0] ? dayList[0].slice(0, 7) : ""].sort().pop();
+  const calMonths = [];
+  for (let m = firstMonth; m <= lastMonth; m = addDays(m + "-28", 7).slice(0, 7)) calMonths.push(m);
+  const selDay = dayList[0] || "";
+  const radio = (group, id, on) => `<input type="radio" class="rx" name="${group}" id="${id}"${on ? " checked" : ""}>`;
+  const radios = kpiMonths.map((m, i) => radio("km", "km-" + m, i === 0)).join("") +
+    calMonths.map((m) => radio("cm", "cm-" + m, m === (selDay ? selDay.slice(0, 7) : lastMonth))).join("") +
+    dayList.map((d) => radio("s", "s-d-" + d, d === selDay)).join("") + weekList.map((w) => radio("s", "s-w-" + w)).join("") +
+    venues.map((v, i) => radio("s", "s-p-" + i)).join("") + radio("s", "s-list");
+  const show = [...kpiMonths.map((m) => `#km-${m}:checked~.nj .km-${m}`), ...calMonths.map((m) => `#cm-${m}:checked~.nj .cm-${m}`),
+    ...dayList.map((d) => `#s-d-${d}:checked~.nj .sd-${d}`), ...weekList.map((w) => `#s-w-${w}:checked~.nj .sw-${w}`),
+    ...venues.map((v, i) => `#s-p-${i}:checked~.nj .sp-${i}`), `#s-list:checked~.nj .slist`].join(",") + `{display:block}`;
+  const lit = [...dayList.map((d) => `#s-d-${d}:checked~.nj .c[for="s-d-${d}"]`), ...weekList.map((w) => `#s-w-${w}:checked~.nj .wkb[for="s-w-${w}"]`)].join(",") +
+    `{background:#276554;color:#fff;border-color:#276554}`;
 
-  // запасной вид без скриптов: недели, внутри дни, внутри проходки
-  const sumHtml = (s) => (!s ? "" : `<aside>${s.headline ? `<p><b>${esc(s.headline)}</b></p>` : ""}<ul>${(s.points || []).map((p) => `<li>${esc(p)}</li>`).join("")}</ul></aside>`);
-  const weeks = [...new Set(sorted.map((v) => weekOf(v.date)))];
-  const fallback = weeks.map((w) => {
-    const list = sorted.filter((v) => weekOf(v.date) === w);
-    const dayList = [...new Set(list.map((v) => v.date))];
-    return `<h2>Неделя ${esc(ruWeek(w))}</h2>${sumHtml(sum.weeks[w])}` + dayList.map((d) =>
-      `<h3>${esc(ruDateLong(d))}</h3>${sumHtml(sum.days[d])}` + list.filter((v) => v.date === d).map((v) =>
-        `<article><p><b>${esc(v.venue)}</b><br><small>${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}${v.guest ? " · контакт с гостями" : ""}</small></p>` +
-        `<p>${esc(v.text)}</p>${v.shelf ? `<p><small><b>Полка:</b> ${esc(v.shelf)}</small></p>` : ""}</article>`).join("")).join("");
+  const njKpi = kpiMonths.map((m, i) => {
+    const arrow = (j, sign) => (kpiMonths[j] ? `<label class="btn" for="km-${kpiMonths[j]}">${sign}</label>` : `<i class="btn off">${sign}</i>`);
+    return `<div class="sx km-${m}"><div class="kh">${arrow(i + 1, "‹")}<h2>План и факт: ${esc(ruMonth(m))}</h2>${arrow(i - 1, "›")}</div>` +
+      `<div class="ks">${data.kpi[m].map(card).join("")}</div>${totalHtml(m)}</div>`;
   }).join("");
+
+  const perDay = {}, perWeek = {};
+  for (const v of sorted) { perDay[v.date] = (perDay[v.date] || 0) + 1; perWeek[weekOf(v.date)] = (perWeek[weekOf(v.date)] || 0) + 1; }
+  const njCal = calMonths.map((m, i) => {
+    const arrow = (j, sign) => (calMonths[j] ? `<label class="btn" for="cm-${calMonths[j]}">${sign}</label>` : `<i class="btn off">${sign}</i>`);
+    let rows = "";
+    for (let w = weekOf(m + "-01"); w.slice(0, 7) <= m; w = addDays(w, 7)) {
+      rows += perWeek[w] ? `<label class="wkb has" for="s-w-${w}">${perWeek[w]}</label>` : `<i class="wkb">·</i>`;
+      for (let k = 0; k < 7; k++) {
+        const d = addDays(w, k), cls = "c" + (d.slice(0, 7) === m ? " in" : "") + (d === now.day ? " now" : "");
+        rows += perDay[d] && d.slice(0, 7) === m ? `<label class="${cls} has" for="s-d-${d}">${Number(d.slice(8))}<sup>${perDay[d]}</sup></label>` : `<i class="${cls}">${Number(d.slice(8))}</i>`;
+      }
+    }
+    const title = ruMonth(m);
+    return `<div class="sx cm-${m}"><div class="calh">${arrow(i - 1, "‹")}<b>${esc(title[0].toUpperCase() + title.slice(1))}</b>${arrow(i + 1, "›")}</div>` +
+      `<div class="grid"><span>Нед.</span>${["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((x) => `<span>${x}</span>`).join("")}${rows}</div></div>`;
+  }).join("");
+
+  const shortDay = (d) => ruDateLong(d).replace(/ \d{4}$/, "");
+  const tabs = (dayId, dayLabel, week, onWeek) =>
+    `<div class="tabs"><label class="tab${onWeek ? "" : " on"}" for="${dayId}"><span class="tt">По дням</span><span class="tp">${esc(dayLabel)}</span><span class="th">итог одного выхода</span></label>` +
+    `<label class="tab${onWeek ? " on" : ""}" for="s-w-${week}"><span class="tt">По неделям</span><span class="tp">${esc(ruWeek(week).replace(/ \d{4}$/, ""))}</span><span class="th">сводка всех выходов за неделю</span></label></div>`;
+  const njDays = dayList.map((d, i) => {
+    const step = (j, text) => (dayList[j] ? `<label class="btn" for="s-d-${dayList[j]}">${text}</label>` : `<i class="btn off">${text}</i>`);
+    const list = sorted.filter((v) => v.date === d);
+    return `<div class="card sx sd-${d}">${tabs("s-d-" + d, shortDay(d), weekOf(d), false)}<div class="kick">Итог дня</div><h2>${esc(ruDateLong(d))}</h2>` +
+      `<div class="chips"><span class="chip">${esc(countLabel(list))}</span></div>${sumHtml(sum.days[d])}` +
+      `<div class="nav">${step(i + 1, "← Предыдущий день")}${step(i - 1, "Следующий день →")}</div></div>`;
+  }).join("");
+  const njWeeks = weekList.map((w) => {
+    const days = dayList.filter((d) => weekOf(d) === w);
+    return `<div class="card sx sw-${w}">${tabs("s-d-" + days[0], shortDay(days[0]), w, true)}<div class="kick">Итог недели</div><h2>${esc(ruWeek(w))}</h2>` +
+      `<div class="chips"><span class="chip">${esc(countLabel(sorted.filter((v) => weekOf(v.date) === w)))}</span><span class="chip">выходов: ${days.length}</span></div>${sumHtml(sum.weeks[w])}` +
+      `<ul class="dl">${[...days].reverse().map((d) => `<li><label for="s-d-${d}"><b>${esc(shortDay(d))}</b>${sum.days[d] && sum.days[d].headline ? " · " + esc(sum.days[d].headline) : ""}</label></li>`).join("")}</ul></div>`;
+  }).join("");
+  const njVenues = venues.map((name, i) => {
+    const list = sorted.filter((v) => v.venue === name);
+    return `<div class="card sx sp-${i}"><div class="kick">История заведения</div><h2>${esc(name)}</h2>` +
+      `<div class="chips"><span class="chip">${esc(countLabel(list))}</span><span class="chip">последний раз ${esc(ruDate(list[0].date))}</span></div>` +
+      `<div class="nav"><label class="btn" for="s-list">← Все заведения</label>${selDay ? `<label class="btn" for="s-d-${selDay}">К последнему дню</label>` : ""}</div></div>`;
+  }).join("");
+  const njList = `<div class="card sx slist"><div class="kick">Заведения</div><h2>Выберите заведение</h2><ul class="dl">` +
+    venues.map((name, i) => `<li><label for="s-p-${i}"><b>${esc(name)}</b> · ${esc(countLabel(sorted.filter((v) => v.venue === name)))}</label></li>`).join("") +
+    `</ul>${selDay ? `<div class="nav"><label class="btn" for="s-d-${selDay}">← К последнему дню</label></div>` : ""}</div>`;
+  const njVisits = sorted.map((v) =>
+    `<div class="v sx sd-${v.date} sw-${weekOf(v.date)} sp-${vIdx[v.venue]}"><div class="t"><label class="vn" for="s-p-${vIdx[v.venue]}">${esc(v.venue)}</label>` +
+    `${v.guest ? `<span class="tag g">контакт с гостями</span>` : ""}</div>` +
+    `<small>${esc([v.id, v.date_label || ruDate(v.date), v.contact].filter(Boolean).join(" · "))}</small>` +
+    `<p>${esc(v.text)}</p>${v.shelf ? `<p><small><b>Полка:</b> ${esc(v.shelf)}</small></p>` : ""}</div>`).join("");
+  const fallback = `<style>${show}${lit}</style>${radios}<div class="nj"><section class="kpi">${njKpi}</section>` +
+    `<div class="tools"><label class="btn wide" for="s-list">Все заведения ▾</label></div>` +
+    `<div class="wrap"><div class="side"><div class="cal">${njCal}<small class="leg">Число — итог одного дня. Кнопка в колонке «Нед.» — сводка всей недели. Обведён день, когда собран отчёт.</small></div></div>` +
+    `<div>${njDays}${njWeeks}${njVenues}${njList}${njVisits}</div></div>` +
+    `<small class="leg">Поиск по слову работает, когда отчёт открыт на компьютере.</small></div>`;
+  const kpiStrip = `<section class="kpi" id="kpi"></section>`;
 
   const css = `*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}body{margin:auto;max-width:1120px;padding:28px 4vw 60px;background:#faf8f3;color:#243833;font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}button{-webkit-tap-highlight-color:transparent}` +
     `h1{font:bold clamp(30px,5vw,48px)/1.05 Georgia,serif;margin:.2em 0 .1em}h2{font-size:20px;margin:0 0 10px}h3{margin:26px 0 6px;color:#276554}small,em{color:#5b7068;font-style:normal;font-size:13px}` +
@@ -1542,6 +1613,9 @@ function renderReport(env, sum, all, now, kpi, buys) {
     `.v{background:#fff;border:1px solid #d5dad3;border-radius:12px;padding:14px 18px;margin-bottom:10px}.v .t{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline}` +
     `.vn{border:0;background:none;font:inherit;font-weight:700;font-size:17px;color:#186247;cursor:pointer;padding:0;text-align:left}.tag{background:#f3e3a3;border-radius:4px;padding:0 6px;font-size:12px}.tag.g{background:#e6e3f3}` +
     `.v p{margin:8px 0 0}.dh{margin:22px 0 8px;color:#276554;font-weight:700}.empty{color:#5b7068;padding:10px 0}` +
+    `.rx,.sx{display:none}.nj label{cursor:pointer;-webkit-tap-highlight-color:transparent}.nj .c,.nj .wkb{display:flex;align-items:center;justify-content:center;font-style:normal}.nj .c{min-height:36px}` +
+    `.nj .btn{display:inline-flex;align-items:center;justify-content:center;font-style:normal;min-width:40px}.btn.off{opacity:.35}.btn.wide{flex:1 1 100%;height:46px;justify-content:space-between;padding:0 14px;color:#276554;font-weight:600}` +
+    `.nj .tab{margin:0}.nj .vn{display:inline-block;padding:4px 0;text-decoration:underline}.nj .dl label{display:block;padding:12px 0}.nj .kpi{margin-top:6px}.nj .card .empty{margin:0}` +
     `@media(max-width:860px){.wrap{grid-template-columns:minmax(0,1fr);gap:16px}.side{position:static}.c{font-size:15px}}` +
     `@media(max-width:600px){body{padding:18px 14px 48px}h1{font-size:30px}` +
     `.kpi{margin:16px 0 18px}.kh{justify-content:space-between}.kh h2{font-size:17px;text-align:center;flex:1}.ks{grid-template-columns:1fr;gap:8px}` +
@@ -1555,7 +1629,7 @@ function renderReport(env, sum, all, now, kpi, buys) {
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(name)} · полевой отчёт</title><style>${css}</style></head><body>` +
     `<header><small>Вектор Сигма · Армения · обновлено ${esc(ruDate(now.day))} в ${esc(now.time)} по Еревану</small><h1>${esc(env.REPORT_TITLE || "Проходки амбассадора")}</h1>` +
     `<small>Всего: ${esc(countLabel(all))}, заведений ${new Set(all.map((v) => v.venue)).size}.</small></header>` +
-    kpiStrip + `<div id="app"></div><div id="static">${fallback}</div>` +
+    `<div id="static">${fallback}</div>` + kpiStrip + `<div id="app"></div>` +
     `<script id="data" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>` +
     `<script>var __name=function(f){return f};(${clientApp.toString()})();</script></body></html>`;
 }
