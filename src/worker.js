@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "4.4 · 29";
+const CODE_VERSION = "4.5 · 30";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -549,6 +549,16 @@ async function feedbackFlow(env, msg, uid, chatId) {
     if (Date.now() - last < FB_ASK_GAP_MS) return await send(env, chatId, "Просьбу уже разослал меньше двух минут назад. Подождите немного."), true;
     await kvPut(env, "askfb", String(Date.now()));
     const allowed = new Set([...ids(env.ADMIN_IDS), ...ids(env.ALLOWED_IDS)]);
+    // Список пользователей начал вестись только с появлением обратной связи. Все, кому бот отвечает,
+    // уже писали ему в личку раньше, поэтому недостающих дописываем из настроек; имя берём у Telegram.
+    const known = new Set(((await env.DB.prepare("SELECT id FROM users").all()).results || []).map((u) => u.id));
+    for (const id of allowed) {
+      if (known.has(id)) continue;
+      const chat = await tg(env, "getChat", { chat_id: id });
+      const who = chat.ok ? fbName(chat.result) : "ID " + id;
+      await env.DB.prepare("INSERT OR IGNORE INTO users (id, name, username, private, first, last, ts) VALUES (?, ?, ?, 'да', '', '', 0)")
+        .bind(id, who, chat.ok && chat.result.username ? "@" + chat.result.username : "").run();
+    }
     const people = ((await env.DB.prepare("SELECT id, name FROM users WHERE private = 'да'").all()).results || []).filter((u) => u.id !== uid && allowed.has(u.id));
     const text = `👋 Это бот <b>${esc(await botMe(env))}</b>.\n` + (arg ? esc(arg) + "\n" : "") +
       "\nРазработчик просит обратную связь: что неудобно, что работает не так, что добавить или переделать.\n\n" +
