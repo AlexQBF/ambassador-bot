@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "4.3 · 28";
+const CODE_VERSION = "4.4 · 29";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -392,6 +392,13 @@ async function handleUpdate(update, env) {
   if (!admin && !ids(env.ALLOWED_IDS).includes(uid)) {
     return void await send(env, chatId, "Доступа к боту нет. Ваш номер: " + uid, 0, { remove_keyboard: true });
   }
+  // обратная связь: отзыв не запрос боту, поэтому разбирается раньше всего остального и без ИИ
+  try {
+    await noteUser(env, msg);
+    if (await feedbackFlow(env, msg, uid, chatId)) return;
+  } catch (err) {
+    console.error("feedback error", err && err.stack ? err.stack : err);
+  }
   // одна общая база: и администраторы, и все из ALLOWED_IDS работают с данными амбассадора
   const target = ambassadorId(env) || uid;
   const brands = reportBrands(env);
@@ -408,7 +415,8 @@ async function handleUpdate(update, env) {
       "— правку любой проходки: «в Cali 3 декабря говорил не с Мосо, а с Нареком», «удали проходку в Ghost от 22 ноября»;\n" +
       "— закрытие месяца: «закрой декабрь».\n\n" +
       "Отчёты выгружаются кнопками внизу: HTML-отчёт и таблица по каждому бренду отдельно. Файл приходит только тому, кто нажал." +
-      (String(env.APP_URL || "").trim() ? " Кнопка «Открыть отчёт» показывает отчёт прямо в Telegram, всегда со свежими данными." : ""),
+      (String(env.APP_URL || "").trim() ? " Кнопка «Открыть отчёт» показывает отчёт прямо в Telegram, всегда со свежими данными." : "") +
+      "\n\n" + FB_HELP,
       0, keyboard(env, true, false));
   }
   if (text === "/start" || text === "/help") {
@@ -417,7 +425,7 @@ async function handleUpdate(update, env) {
       "Я покажу, как понял, и спрошу, чего не хватило. Запишу только после твоего «да».\n\n" +
       "Если рассказываешь не в тот же день, скажи, когда это было: «вчера», «в пятницу».\n\n" +
       "Вспомнил детали старой встречи — скажи, когда и с кем она была и что добавить.\n\n" +
-      "Когда проходки на сегодня закончены, нажми кнопку внизу.",
+      "Когда проходки на сегодня закончены, нажми кнопку внизу.\n\n" + FB_HELP,
       0, keyboard(env, false, false));
   }
 
@@ -463,6 +471,132 @@ async function handleUpdate(update, env) {
       await tg(env, "deleteMessage", { chat_id: chatId, message_id: status.message_id });
     }
   }
+}
+
+// ---------- Обратная связь (единый порядок для всех ботов: заметка проекта «obratnaya-svyaz-botov») ----------
+// Отзывы и список пользователей лежат в базе бота (таблицы feedback и users) с теми же столбцами,
+// что листы «Отзывы» и «Пользователи» у ботов с Google-таблицей.
+const FB_HELP = "Пожелание или замечание по боту: /feedback и текст — передам разработчику.";
+const FB_ASK = "Напишите пожелание или замечание ответом на это сообщение или просто следующим сообщением — передам разработчику.";
+const FB_PREFIX = /^(?:отзыв|фидбек|пожелание|обратная связь)\s*:\s*/i;
+const FB_WAIT_MS = 10 * 60000, FB_USER_MS = 6 * 3600000, FB_ASK_GAP_MS = 2 * 60000;
+
+function fbName(from) { return [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || "без имени"; }
+function fbWhen() { const n = localNow(); return ruDate(n.day) + " " + n.time; }
+async function devId(env) { return String(env.DEV_ID || "").trim() || (await kvGet(env, "dev")) || ""; }
+async function botMe(env) {
+  let me = JSON.parse((await kvGet(env, "botme")) || "null");
+  if (!me) {
+    const data = await tg(env, "getMe", {});
+    if (data.ok) { me = { name: data.result.first_name || "", username: data.result.username || "" }; await kvPut(env, "botme", JSON.stringify(me)); }
+  }
+  me = me || { name: "Амбассадор // Vektor Sigma", username: "" };
+  return me.name + (me.username ? ` (@${me.username})` : "");
+}
+// сообщение с выделением; если Telegram не принял разметку, уходит простым текстом
+async function sendHtml(env, chatId, html, replyTo) {
+  const body = { chat_id: chatId, text: html.slice(0, TG_LIMIT), parse_mode: "HTML", link_preview_options: { is_disabled: true } };
+  if (replyTo) body.reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
+  let data = await tg(env, "sendMessage", body);
+  if (!data.ok && /parse|entit/i.test(data.description || "")) {
+    data = await tg(env, "sendMessage", { ...body, parse_mode: undefined, text: html.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").slice(0, TG_LIMIT) });
+  }
+  return data.ok ? data.result : null;
+}
+
+// Список пользователей: ID | Имя | Username | Личка | Первый раз | Последний раз. Обновляется не чаще раза в шесть часов.
+async function noteUser(env, msg) {
+  const id = String(msg.from.id), now = Date.now();
+  const row = await env.DB.prepare("SELECT ts FROM users WHERE id = ?").bind(id).first();
+  if (row && now - row.ts < FB_USER_MS) return;
+  const when = fbWhen(), name = fbName(msg.from), username = msg.from.username ? "@" + msg.from.username : "";
+  if (row) await env.DB.prepare("UPDATE users SET name = ?, username = ?, private = 'да', last = ?, ts = ? WHERE id = ?").bind(name, username, when, now, id).run();
+  else await env.DB.prepare("INSERT INTO users (id, name, username, private, first, last, ts) VALUES (?, ?, ?, 'да', ?, ?, ?)").bind(id, name, username, when, when, now).run();
+}
+
+// Возвращает true, если сообщение было про обратную связь и уже обработано.
+async function feedbackFlow(env, msg, uid, chatId) {
+  const raw = (msg.text || msg.caption || "").trim();
+  const cmd = /^\/([a-z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(raw);
+  const name = cmd ? cmd[1].toLowerCase() : "", arg = cmd ? (cmd[2] || "").trim() : "";
+  const isButton = Object.values(BTN).includes(raw) || reportBrands(env).some((b) => raw === brandBtn(b));
+  const media = msg.photo ? "[картинка]" : msg.voice || msg.audio || msg.video_note ? "[голосовое]" : msg.video || msg.animation ? "[видео]" :
+    msg.document ? "[файл]" : msg.sticker ? "[стикер]" : "";
+
+  // ожидание отзыва после /feedback без текста: другая команда или кнопка его снимает
+  const waitKey = "fbwait:" + uid;
+  const wait = JSON.parse((await kvGet(env, waitKey)) || "null");
+  const waiting = !!wait && Date.now() - wait.ts < FB_WAIT_MS;
+  if (wait && (cmd || isButton || !waiting)) await kvDel(env, waitKey);
+
+  const dev = await devId(env);
+  const devCommands = "Команды разработчика:\n/askfeedback [текст] — разослать всем просьбу оставить отзыв\n/feedbacks — последние 10 отзывов";
+  if (name === "dev") {
+    if (!dev) {
+      await kvPut(env, "dev", uid);
+      return await send(env, chatId, "Записал вас разработчиком этого бота. Отзывы пользователей будут приходить сюда.\n\n" + devCommands), true;
+    }
+    return await send(env, chatId, dev === uid ? "Вы уже записаны разработчиком этого бота.\n\n" + devCommands : "Разработчик у этого бота уже назначен."), true;
+  }
+  if (name === "askfeedback" || name === "feedbacks") {
+    if (dev !== uid) return await send(env, chatId, "Эта команда — для разработчика бота."), true;
+    if (name === "feedbacks") {
+      const rows = (await env.DB.prepare("SELECT at, who, username, chat, text FROM feedback ORDER BY n DESC LIMIT 10").all()).results || [];
+      return await send(env, chatId, rows.length ? "Последние отзывы:\n\n" + rows.map((r) =>
+        `${r.at} · ${r.who}${r.username ? " " + r.username : ""} · ${r.chat}\n${r.text}`).join("\n\n") : "Отзывов пока нет."), true;
+    }
+    const last = Number((await kvGet(env, "askfb")) || 0);
+    if (Date.now() - last < FB_ASK_GAP_MS) return await send(env, chatId, "Просьбу уже разослал меньше двух минут назад. Подождите немного."), true;
+    await kvPut(env, "askfb", String(Date.now()));
+    const allowed = new Set([...ids(env.ADMIN_IDS), ...ids(env.ALLOWED_IDS)]);
+    const people = ((await env.DB.prepare("SELECT id, name FROM users WHERE private = 'да'").all()).results || []).filter((u) => u.id !== uid && allowed.has(u.id));
+    const text = `👋 Это бот <b>${esc(await botMe(env))}</b>.\n` + (arg ? esc(arg) + "\n" : "") +
+      "\nРазработчик просит обратную связь: что неудобно, что работает не так, что добавить или переделать.\n\n" +
+      "Напишите /feedback и своё пожелание одним сообщением, например:\n<code>/feedback хочу, чтобы бот …</code>\n\n" +
+      "Команда работает всегда: пришла мысль — сразу пишите. Всё попадает разработчику.";
+    const failed = [];
+    for (const u of people) if (!(await sendHtml(env, u.id, text))) failed.push(u.name);
+    return await send(env, chatId, `Просьбу оставить отзыв разослал.\nВ личку: ${people.length - failed.length} из ${people.length}. В рабочие чаты: 0 из 0.` +
+      (failed.length ? `\nНе дошло: ${failed.join(", ")}.` : "")), true;
+  }
+
+  const prefix = !cmd && FB_PREFIX.test(raw);
+  const replied = msg.reply_to_message && msg.reply_to_message.from && msg.reply_to_message.from.is_bot &&
+    String(msg.reply_to_message.text || "").startsWith("Напишите пожелание или замечание");
+  let body = null;
+  if (name === "feedback") body = arg;
+  else if (prefix) body = raw.replace(FB_PREFIX, "").trim();
+  else if (!cmd && !isButton && (replied || waiting)) body = raw;
+  if (body === null) return false;
+
+  if (!body && !media) {
+    await kvPut(env, waitKey, JSON.stringify({ ts: Date.now() }));
+    return await send(env, chatId, FB_ASK, msg.message_id), true;
+  }
+  await kvDel(env, waitKey);
+  const text = [body, media].filter(Boolean).join(" ");
+  const who = fbName(msg.from), username = msg.from.username ? "@" + msg.from.username : "";
+
+  // сначала разработчику, потом в базу: сбой одного не отменяет другое
+  let delivered = "разработчик не назначен";
+  if (dev) {
+    let ok = null;
+    try {
+      ok = await sendHtml(env, dev, `💬 <b>Отзыв</b> · ${esc(await botMe(env))}\nОт: <b>${esc(who)}</b>${username ? " " + esc(username) : ""} · ID <code>${esc(uid)}</code> · личка\n\n${esc(text.slice(0, 3500))}`);
+      if (media) await tg(env, "forwardMessage", { chat_id: dev, from_chat_id: chatId, message_id: msg.message_id });
+    } catch (err) { console.error("feedback to dev", err); }
+    delivered = ok ? "да" : "нет";
+  }
+  let saved = false;
+  try {
+    await env.DB.prepare("INSERT INTO feedback (at, who, username, uid, chat, text, version, delivered, status) VALUES (?, ?, ?, ?, 'личка', ?, ?, ?, '')")
+      .bind(fbWhen(), who, username, uid, text, CODE_VERSION, delivered).run();
+    saved = true;
+  } catch (err) { console.error("feedback save", err); }
+  const more = " Появится ещё мысль — снова /feedback и текст.";
+  await send(env, chatId, delivered === "да" ? `Спасибо, ${saved ? "записал и " : ""}передал разработчику.` + more :
+    saved ? "Спасибо, записал." + more : "Не получилось сохранить отзыв. Попробуйте ещё раз чуть позже.", msg.message_id);
+  return true;
 }
 
 // Кнопки под полем ввода: подтверждение черновика, выгрузка отчётов, конец дня
@@ -1960,6 +2094,8 @@ async function initDb(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS visits (uid TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (uid, id))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, username TEXT, private TEXT, first TEXT, last TEXT, ts INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS feedback (n INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, who TEXT, username TEXT, uid TEXT, chat TEXT, text TEXT, version TEXT, delivered TEXT, status TEXT)"),
     env.DB.prepare("DELETE FROM seen WHERE ts < ?").bind(Date.now() - 3 * 86400000),
   ]);
   for (const id of PURGE_IDS) {
