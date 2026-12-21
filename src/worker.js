@@ -5,7 +5,7 @@
 
 import { SEED_VISITS, SEED_CLOSED } from "./seed.js";
 
-const CODE_VERSION = "4.5 · 30";
+const CODE_VERSION = "4.6 · 31";
 
 // Номера, чьи данные удаляются из базы целиком (участник теста, убран по просьбе владельца 08.12.2026)
 const PURGE_IDS = ["7317844900"];
@@ -306,6 +306,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
+      if (["/webhook", "/app/report", "/check"].includes(url.pathname)) env = await withCfg(env);
       if (url.pathname === "/webhook" && request.method === "POST") {
         if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
           return new Response("forbidden", { status: 403 });
@@ -352,6 +353,7 @@ export default {
   async scheduled(event, env) {
     try {
       await initDb(env);
+      env = await withCfg(env);
       await autoSeed(env);
       const now = localNow();
       const rows = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'state:%'").all();
@@ -381,6 +383,7 @@ async function handleUpdate(update, env) {
   const fresh = await env.DB.prepare("INSERT OR IGNORE INTO seen (id, ts) VALUES (?, ?)")
     .bind(update.update_id, Date.now()).run();
   if (!fresh.meta.changes) return;
+  await logMsg(env, msg.from.id, msg.chat.id, "in", msgKind(msg), msg.text || msg.caption || "");
 
   const chatId = msg.chat.id;
   const uid = String(msg.from.id);
@@ -1138,6 +1141,7 @@ async function sendFile(env, chat, bytes, type, name, caption) {
   const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendDocument`, { method: "POST", body: form });
   const data = await res.json().catch(() => ({}));
   if (!data.ok) console.error("sendDocument", chat, data.description || res.status);
+  await logMsg(env, "", chat, "out", "файл", (data.ok ? "" : "ошибка Telegram: " + (data.description || res.status) + "\n") + name + (caption ? "\n" + caption : ""));
 }
 
 // Понедельник недели, в которую попадает дата
@@ -2107,6 +2111,9 @@ async function initDb(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, username TEXT, private TEXT, first TEXT, last TEXT, ts INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS feedback (n INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, who TEXT, username TEXT, uid TEXT, chat TEXT, text TEXT, version TEXT, delivered TEXT, status TEXT)"),
     env.DB.prepare("DELETE FROM seen WHERE ts < ?").bind(Date.now() - 3 * 86400000),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS cfg (k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER, who TEXT)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS log (n INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, uid TEXT, chat TEXT, dir TEXT, kind TEXT, text TEXT)"),
+    env.DB.prepare("DELETE FROM log WHERE ts < ?").bind(Date.now() - 90 * 86400000),
   ]);
   for (const id of PURGE_IDS) {
     if (await kvGet(env, "purged:" + id)) continue;
@@ -2117,6 +2124,42 @@ async function initDb(env) {
     await kvPut(env, "purged:" + id, "1");
   }
   dbReady = true;
+}
+
+// ---------- Пульт: настройки и журнал ----------
+// Пульт (pult.vektorsigma.am) подключён к этой же базе. Настройки, поменянные в пульте, лежат в таблице cfg
+// и главнее переменных из wrangler.toml; исходные значения бот кладёт в kv «cfg:defaults», чтобы пульт их показал.
+// Журнал переписки — таблица log, хранится 90 дней. Секреты (BOT_TOKEN, OPENAI_KEY, WEBHOOK_SECRET) через пульт не меняются.
+const CFG_KEYS = ["ALLOWED_IDS", "ADMIN_IDS", "AMBASSADOR_ID", "REPORT_IDS", "AMBASSADOR_NAME", "AMBASSADOR_NAME_DAT", "REPORT_TITLE",
+  "REPORT_FILE_PREFIX", "REPORT_BRANDS", "BRANDS", "OPENAI_MODEL", "WHISPER_HINT", "EXTRA_PROMPT", "DEV_ID"];
+let cfgSnap = "";
+async function withCfg(env) {
+  try {
+    await initDb(env);
+    const vals = {};
+    for (const k of CFG_KEYS) vals[k] = env[k] == null ? "" : String(env[k]);
+    const snap = JSON.stringify({ version: CODE_VERSION, vals });
+    if (snap !== cfgSnap) { await kvPut(env, "cfg:defaults", snap); cfgSnap = snap; }
+    const rows = await env.DB.prepare("SELECT k, v FROM cfg").all();
+    const over = {};
+    for (const r of rows.results || []) if (CFG_KEYS.includes(r.k)) over[r.k] = r.v;
+    return Object.keys(over).length ? { ...env, ...over } : env;
+  } catch (err) {
+    console.error("cfg error", err && err.stack ? err.stack : err);
+    return env; // база недоступна — работаем на переменных из wrangler.toml
+  }
+}
+function msgKind(msg) {
+  if (msg.voice || msg.audio || msg.video_note) return "голосовое " + ((msg.voice || msg.audio || msg.video_note).duration || 0) + " с";
+  return msg.photo ? "картинка" : msg.document ? "файл" : msg.video || msg.animation ? "видео" : msg.sticker ? "стикер" : "text";
+}
+async function logMsg(env, uid, chat, dir, kind, text) {
+  try {
+    await env.DB.prepare("INSERT INTO log (ts, uid, chat, dir, kind, text) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(Date.now(), String(uid || ""), String(chat || ""), dir, kind, String(text || "").slice(0, 4000)).run();
+  } catch (err) {
+    console.error("log error", err && err.message);
+  }
 }
 
 async function kvGet(env, k) {
@@ -2204,6 +2247,10 @@ async function tg(env, method, body) {
   });
   const data = await res.json().catch(() => ({}));
   if (!data.ok) console.error("telegram", method, data.description || res.status);
+  if (method === "sendMessage" || method === "editMessageText") {
+    await logMsg(env, "", body.chat_id, "out", method === "sendMessage" ? "text" : "правка",
+      (data.ok ? "" : "ошибка Telegram: " + (data.description || res.status) + "\n") + String(body.text || "").replace(/<[^>]+>/g, ""));
+  }
   return data;
 }
 
